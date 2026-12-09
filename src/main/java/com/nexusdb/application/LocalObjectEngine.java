@@ -52,7 +52,12 @@ public final class LocalObjectEngine {
 
     public FileManifest reconstruct(UUID id, Path destination) throws IOException {
         checkInterrupted();
-        FileManifest manifest = manifests.load(id);
+        return reconstruct(manifests.load(id), destination);
+    }
+
+    FileManifest reconstruct(FileManifest manifest, Path destination) throws IOException {
+        checkInterrupted();
+        UUID id = manifest.id();
         AtomicFiles.publishNew(destination.toAbsolutePath(), temporary -> {
             var fileDigest = Sha256.digest();
             byte[] buffer = new byte[8192];

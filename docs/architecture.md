@@ -36,3 +36,21 @@ Reconstruction streams each chunk into a same-directory staging file while verif
 Ordinary failures remove staging files. Process termination or cleanup failure can leave temporary files. A cleanup error after successful publication can make the call report an error even though the complete destination is visible. Failed ingests can leave published chunks with no manifest. M1 has no garbage collection. Directory entries are not explicitly synced, so atomic visibility and restart recovery after normal shutdown do not guarantee power-loss durability. Sources should remain stable during ingest. SHA-256 checks detect corruption against recorded hashes. A writer with access to the entire store can alter both the data and its metadata.
 
 See the [publication ADR](adr/0001-atomic-local-publication.md) for filesystem assumptions.
+
+## M2 local version history
+
+M2 keeps M1 chunks and manifests unchanged and adds three directories.
+
+| Path | Purpose |
+|---|---|
+| `versions/<uuid>.nxv` | Immutable version record |
+| `refs/ref-<object>` | Current version UUID for a named object |
+| `ref-locks/lock-<object>` | Persistent file used for cross-process locking |
+
+Object names are lowercase ASCII, begin with a letter or digit, and contain at most 64 characters. Subsequent positions may include underscores and hyphens. CLI version IDs are canonical lowercase UUIDs. A version can extend only the current head supplied as its expected parent. History validates object ownership, missing records, and cycles. The parent chain defines order even if wall-clock timestamps move backwards.
+
+Version records use the four ASCII bytes NXV1, followed by the version UUID, object name, manifest UUID, optional parent UUID, timestamp, and optional commit message. Named references contain the four ASCII bytes NXR1 and one UUID. Numbers are big-endian. A UUID has two 64-bit halves, most significant first. Strings use an unsigned 16-bit byte length and Java modified UTF-8. Each optional field begins with a one-byte marker of 0 or 1. Timestamps are signed 64-bit Unix epoch seconds followed by a 32-bit nanosecond adjustment. The message is limited to 4,096 UTF-16 units. Both formats reject trailing bytes.
+
+History reads from one observed head. Historical operations currently traverse the chain in memory. The version diff aligns chunk references by index. Shared positions are reused or changed, and unmatched tails are added or removed. The additional content-reuse count includes newer references whose chunk occurs anywhere in the older manifest, including repeated references.
+
+See the [reference publication ADR](adr/0002-local-version-references.md) for locking, interruption, orphan records, and durability.

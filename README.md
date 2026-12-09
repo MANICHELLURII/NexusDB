@@ -1,6 +1,6 @@
 # NexusDB
 
-NexusDB M1 is a local content-addressable object storage engine for Java 21. It streams files into fixed-size chunks, stores identical chunks once, and persists ordered manifests for verified reconstruction across process restarts.
+NexusDB is a local version-controlled content-addressable storage engine for Java 21. It streams files into fixed-size chunks, stores identical chunks once, and persists ordered manifests for verified reconstruction across process restarts.
 
 ## Build and run
 
@@ -21,6 +21,49 @@ java -jar target/nexusdb-0.1.0-SNAPSHOT.jar get storage 'printed-manifest-uuid' 
 ```
 
 Replace the UUID placeholder with the ID printed by `put`. An optional final `put` argument sets the chunk size in bytes. The default is 4 MiB. Restore requires an unused destination in an existing directory and fails if that name is already occupied. Storage and restores require hard-link support on the destination filesystem. Chunk sizes range from 1 byte to 16 MiB, and each manifest can reference up to 65,536 chunks.
+
+## Manage local versions
+
+Use `none` as the expected head for a new object. For another commit or a rollback, supply the head UUID you observed. A conflict reports the actual head so you can inspect the new version before retrying. History prints newest first. Checkout requires an unused output path.
+
+```powershell
+$jar = 'target/nexusdb-0.1.0-SNAPSHOT.jar'
+java -jar $jar commit storage sample .\sample.bin none 'initial import'
+$first = java -jar $jar head storage sample
+java -jar $jar commit storage sample .\updated.bin $first 'second version'
+$second = java -jar $jar head storage sample
+java -jar $jar history storage sample
+java -jar $jar diff storage sample $first $second
+java -jar $jar checkout storage sample $first .\original.bin
+java -jar $jar rollback storage sample $first $second 'restore original content'
+```
+
+Rollback publishes a new version that reuses a historical manifest. The head advances, and all previous versions remain in history. Diff reports added, removed, reused, and changed positions, plus content reused across positions.
+
+### Reproduce the M2 storage demo
+
+Build the project, then run from the repository root. The demo retains its dataset and outputs under the ignored `target/benchmarks/` directory and needs about 1 GiB of free space.
+
+```powershell
+New-Item -ItemType Directory -Force target/benchmarks/classes | Out-Null
+javac -cp target/classes -d target/benchmarks/classes benchmarks/M2Demo.java
+java -Xms256m -Xmx256m -cp 'target/classes;target/benchmarks/classes' M2Demo target/benchmarks
+```
+
+On Linux, create the classes directory with `mkdir -p target/benchmarks/classes` and use `target/classes:target/benchmarks/classes` as the Java classpath. The demo writes three deterministic 100 MiB revisions, replacing five aligned 4 MiB chunks in each successor. It checks out all three revisions, rolls back to the baseline, and verifies the four output hashes. Timings use one local invocation with no explicit warm-up, and exclude dataset creation and the independent hash checks.
+
+On Windows 11 with Java 21.0.2, NTFS on NVMe, and a 256 MiB JVM heap, three revisions stored **300 MiB logical in 140 MiB of unique chunk data**, saving 53.33%. After rollback the history accounted for 400 MiB logical with the same 140 MiB of chunks, saving 65%. These counts exclude metadata, inputs, restore outputs, and filesystem allocation overhead.
+
+| Timed operation | Observed latency |
+|---|---:|
+| Commits 1–3 | 1,665.939 / 1,177.688 / 1,062.099 ms |
+| Head / history / diff | 3.008 / 6.285 / 36.131 ms |
+| Checkouts 1–3 | 1,030.952 / 1,263.096 / 874.210 ms |
+| Rollback / rollback checkout | 43.298 / 1,112.927 ms |
+
+All four restored hashes matched. The second-to-third diff showed 20 reused and five changed positions. These are single-run observations with the OS cache left intact.
+
+See the [reference publication ADR](docs/adr/0002-local-version-references.md) for locking and crash limitations.
 
 ## Reproduce the M1 benchmark
 
