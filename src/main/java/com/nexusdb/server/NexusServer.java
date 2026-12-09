@@ -16,14 +16,19 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 @SpringBootApplication
-@EnableConfigurationProperties(ServerSettings.class)
+@EnableConfigurationProperties({ServerSettings.class, RuntimeLimits.class})
 @SecurityScheme(name = "bearer", type = SecuritySchemeType.HTTP, scheme = "bearer", bearerFormat = "JWT")
 public class NexusServer {
     @Bean
     @DependsOnDatabaseInitialization
-    LocalObjectEngine payloadEngine(ServerSettings settings, JdbcClient jdbc, ManifestStore manifests) throws IOException {
+    StoreNamespace storeNamespace(ServerSettings settings, JdbcClient jdbc) throws IOException {
         UUID identity = jdbc.sql("SELECT id FROM store_identity WHERE singleton").query(UUID.class).single();
         StoreAuthority.server(settings.storageRoot().toAbsolutePath(), identity);
+        return new StoreNamespace("nexus:" + identity + ":");
+    }
+
+    @Bean
+    LocalObjectEngine payloadEngine(ServerSettings settings, ManifestStore manifests, StoreNamespace namespace) {
         return new LocalObjectEngine(new LocalChunkStore(settings.storageRoot()), manifests,
                 new FixedSizeChunker(FixedSizeChunker.DEFAULT_CHUNK_SIZE));
     }

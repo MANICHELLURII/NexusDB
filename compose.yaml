@@ -1,6 +1,9 @@
 services:
   postgres:
     image: postgres:16-alpine
+    command: ["postgres", "-c", "shared_preload_libraries=${NEXUS_PG_PRELOAD:-}"]
+    mem_limit: ${NEXUS_DB_MEMORY:-768m}
+    cpus: ${NEXUS_DB_CPUS:-4}
     environment:
       POSTGRES_DB: nexusdb
       POSTGRES_USER: nexusdb
@@ -13,19 +16,51 @@ services:
       timeout: 3s
       retries: 20
 
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "${NEXUS_REDIS_MAXMEMORY:-48mb}", "--maxmemory-policy", "noeviction"]
+    mem_limit: ${NEXUS_REDIS_MEMORY:-128m}
+    cpus: ${NEXUS_REDIS_CPUS:-2}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   nexusdb:
     build: .
+    mem_limit: ${NEXUS_APP_MEMORY:-1152m}
+    cpus: ${NEXUS_APP_CPUS:-12}
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_started
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/nexusdb
       SPRING_DATASOURCE_USERNAME: nexusdb
       SPRING_DATASOURCE_PASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD}
+      SPRING_DATA_REDIS_HOST: redis
       NEXUS_JWT_KEY_BASE64: ${NEXUS_JWT_KEY_BASE64:?Set NEXUS_JWT_KEY_BASE64}
       NEXUS_MAX_UPLOAD_BYTES: ${NEXUS_MAX_UPLOAD_BYTES:-536870912}
       NEXUS_MAX_CONCURRENT_TRANSFERS: ${NEXUS_MAX_CONCURRENT_TRANSFERS:-16}
       NEXUS_TOKEN_TTL: ${NEXUS_TOKEN_TTL:-PT15M}
+      NEXUS_HTTP_WORKERS: ${NEXUS_HTTP_WORKERS:-80}
+      NEXUS_HTTP_QUEUE: ${NEXUS_HTTP_QUEUE:-128}
+      NEXUS_HTTP_CONNECTIONS: ${NEXUS_HTTP_CONNECTIONS:-256}
+      NEXUS_DB_POOL: ${NEXUS_DB_POOL:-10}
+      NEXUS_DB_MIN_IDLE: ${NEXUS_DB_MIN_IDLE:-2}
+      NEXUS_CACHE_TTL_SECONDS: ${NEXUS_CACHE_TTL_SECONDS:-60}
+      NEXUS_CACHE_LOCAL_KIB: ${NEXUS_CACHE_LOCAL_KIB:-8192}
+      NEXUS_PER_USER_TRANSFERS: ${NEXUS_PER_USER_TRANSFERS:-16}
+      NEXUS_TRANSFER_QUEUE: ${NEXUS_TRANSFER_QUEUE:-64}
+      NEXUS_TRANSFER_WAIT_MILLIS: ${NEXUS_TRANSFER_WAIT_MILLIS:-15000}
+      NEXUS_AUTH_BURST: ${NEXUS_AUTH_BURST:-40}
+      NEXUS_AUTH_PER_SECOND: ${NEXUS_AUTH_PER_SECOND:-5}
+      NEXUS_API_BURST: ${NEXUS_API_BURST:-1200}
+      NEXUS_API_PER_SECOND: ${NEXUS_API_PER_SECOND:-600}
+      NEXUS_OUTAGE_PER_SECOND: ${NEXUS_OUTAGE_PER_SECOND:-200}
+      NEXUS_SCAN_GRACE_SECONDS: ${NEXUS_SCAN_GRACE_SECONDS:-300}
       JAVA_TOOL_OPTIONS: ${NEXUS_JAVA_OPTIONS:--Xmx768m}
     ports:
       - "127.0.0.1:${NEXUS_HTTP_PORT:-8080}:8080"

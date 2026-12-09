@@ -3,6 +3,8 @@ package com.nexusdb.server;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import java.time.Duration;
+import java.util.List;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.util.Base64;
 import java.util.Set;
 import java.util.UUID;
@@ -28,6 +30,9 @@ import org.springframework.security.oauth2.jwt.JwtTimestampValidator;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 
 @Configuration
 class SecurityConfiguration {
@@ -52,7 +57,7 @@ class SecurityConfiguration {
     }
 
     @Bean
-    JwtDecoder jwtDecoder(SecretKeySpec jwtKey) {
+    JwtDecoder jwtDecoder(SecretKeySpec jwtKey, MeterRegistry meters) {
         var decoder = NimbusJwtDecoder.withSecretKey(jwtKey).macAlgorithm(MacAlgorithm.HS256).build();
         decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(new JwtTimestampValidator(Duration.ZERO),
                 new JwtIssuerValidator(ISSUER), jwt -> {
@@ -67,7 +72,8 @@ class SecurityConfiguration {
                     }
                     return OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token"));
                 }));
-        return decoder;
+        var timing = meters.timer("nexus.jwt.validation");
+        return token -> timing.record(() -> decoder.decode(token));
     }
 
     @Bean
@@ -76,7 +82,7 @@ class SecurityConfiguration {
     }
 
     @Bean
-    SecurityFilterChain security(HttpSecurity http, ObjectMapper json) throws Exception {
+    SecurityFilterChain security(HttpSecurity http, ObjectMapper json, RequestLimits limits) throws Exception {
         var denied = new org.springframework.security.oauth2.server.resource.web.BearerTokenAuthenticationEntryPoint();
         org.springframework.security.web.AuthenticationEntryPoint unauthorized = (request, response, failure) -> {
             denied.commence(request, response, failure);
@@ -86,15 +92,22 @@ class SecurityConfiguration {
             json.writeValue(response.getOutputStream(), ApiProblems.problem(HttpStatus.UNAUTHORIZED,
                     "A valid bearer token is required", request));
         };
+        var jwtRoles = new JwtAuthenticationConverter();
+        jwtRoles.setJwtGrantedAuthoritiesConverter(jwt ->
+                List.of(new SimpleGrantedAuthority("ROLE_" + jwt.getClaimAsString("role"))));
         return http.csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(sessions -> sessions.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health/**", "/swagger-ui.html", "/swagger-ui/**",
                                 "/v3/api-docs", "/v3/api-docs/**", "/v3/api-docs.yaml").permitAll()
+                        .requestMatchers("/actuator/metrics", "/actuator/metrics/**", "/actuator/reconciliation")
+                        .hasRole("ADMIN")
                         .anyRequest().authenticated())
                 .exceptionHandling(errors -> errors.authenticationEntryPoint(unauthorized))
-                .oauth2ResourceServer(oauth -> oauth.jwt(jwt -> {}).authenticationEntryPoint(unauthorized))
+                .oauth2ResourceServer(oauth ->
+                        oauth.jwt(jwt -> jwt.jwtAuthenticationConverter(jwtRoles)).authenticationEntryPoint(unauthorized))
+                .addFilterAfter(new RateLimitFilter(limits, json), BearerTokenAuthenticationFilter.class)
                 .build();
     }
 }

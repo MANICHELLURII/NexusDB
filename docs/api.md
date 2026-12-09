@@ -22,3 +22,9 @@ Usernames use 3–64 lowercase ASCII letters, digits, underscores or hyphens and
 An object head ETag is a quoted UUID or `"empty"`. Pass the exact strong tag obtained from the server. A missing `If-Match` yields 428. A nonmatching tag, including a concurrent lost update, yields 412. Duplicate object names for the same owner and duplicate usernames yield 409. Invalid requests yield 400, invalid authentication yields 401, and oversized uploads yield 413. Errors use RFC 9457 Problem Details with a status and request instance. Successful version metadata exposes a whole-file SHA-256 for verification. Chunk identifiers and physical storage accounting are private to operators.
 
 List responses contain `items`, `page`, `size`, and `hasMore`. Offset pages are ordered deterministically for a stable dataset. Concurrent writes can shift later pages.
+
+## Rate and transfer limits
+
+Registration and login share a rate budget per source IP. Authenticated object requests have a rate budget per account. A full budget, transfer queue, or account transfer allocation can produce 429 with a Retry-After header. When Redis is unavailable, new login and registration return 503 with Retry-After. Existing bearer sessions use a smaller in-process limit and still require PostgreSQL authorization.
+
+An ADMIN token is required for `/actuator/metrics` and `/actuator/reconciliation`. Reconciliation is read-only and its output is intended for the storage operator. See the [recovery ADR](adr/0004-generation-scoped-cache-and-recovery.md).

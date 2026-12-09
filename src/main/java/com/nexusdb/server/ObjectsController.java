@@ -16,14 +16,12 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.Semaphore;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -40,13 +38,13 @@ class ObjectsController {
     private final ServerMetadata metadata;
     private final LocalObjectEngine payload;
     private final ServerSettings settings;
-    private final Semaphore transfers;
+    private final TransferLimits transfers;
 
-    ObjectsController(ServerMetadata metadata, LocalObjectEngine payload, ServerSettings settings) {
+    ObjectsController(ServerMetadata metadata, LocalObjectEngine payload, ServerSettings settings, TransferLimits transfers) {
         this.metadata = metadata;
         this.payload = payload;
         this.settings = settings;
-        transfers = new Semaphore(settings.maxConcurrentTransfers(), true);
+        this.transfers = transfers;
     }
 
     record CreateObject(@NotNull @Pattern(regexp = "[a-z0-9][a-z0-9_-]{0,63}") String name) {}
@@ -89,11 +87,9 @@ class ObjectsController {
             throw UploadLimit.tooLarge();
         }
         FileManifest manifest;
-        takeTransfer();
-        try (var input = new UploadLimit(request.getInputStream(), settings.maxUploadBytes())) {
+        try (var slot = transfers.enter(actor.id(), "upload");
+             var input = new UploadLimit(request.getInputStream(), settings.maxUploadBytes())) {
             manifest = payload.prepare(input, filename);
-        } finally {
-            transfers.release();
         }
         return versionCreated(id, metadata.publish(actor, id, expected, manifest, message));
     }
@@ -108,13 +104,11 @@ class ObjectsController {
     @GetMapping(value = "/{id}/versions/{versionId}/content", produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     void download(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id, @PathVariable UUID versionId,
                   HttpServletResponse response) throws IOException {
-        var version = metadata.version(Actor.from(jwt), id, versionId);
+        var actor = Actor.from(jwt);
+        var version = metadata.version(actor, id, versionId);
         var manifest = metadata.load(version.manifestId());
-        takeTransfer();
-        try {
+        try (var slot = transfers.enter(actor.id(), "download")) {
             verifiedDownload(response, versionId, manifest);
-        } finally {
-            transfers.release();
         }
     }
 
@@ -158,19 +152,8 @@ class ObjectsController {
                 diff.entries().stream().map(entry -> new DiffEntry(entry.index(), entry.kind())).toList());
     }
 
-    private void takeTransfer() throws InterruptedIOException {
-        try {
-            transfers.acquire();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            var failure = new InterruptedIOException("Interrupted waiting for a transfer slot");
-            failure.initCause(e);
-            throw failure;
-        }
-    }
-
     private UUID precondition(Actor actor, UUID id, String ifMatch) {
-        UUID actual = metadata.object(actor, id).headVersionId();
+        UUID actual = metadata.authoritativeHead(actor, id);
         if (ifMatch == null) {
             throw new ApiFailure(HttpStatus.PRECONDITION_REQUIRED, "Supply If-Match with the current object ETag");
         }

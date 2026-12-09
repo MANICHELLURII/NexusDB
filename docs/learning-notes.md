@@ -20,3 +20,10 @@
 - **Database and filesystem consistency.** Compare a rejected upload, a database rollback, and a missing committed chunk. Identify which recovery actions require a matched metadata and payload backup.
 - **Resource-level authorization.** Compare authentication, ownership lookup, and the write-time authorization predicate. Check which errors can leak resource existence.
 - **Streaming and latency.** Measure the trade-off between streaming an unverified download and verifying a disk spool before sending success. Compare throughput to high-percentile metadata latency under concurrent traffic.
+
+## M4 performance and recovery
+
+- **Attribution.** Compare PostgreSQL execution time with server and client timing. Repeat requests using fresh and reused connections. Avoid inferring an index problem from end-to-end percentiles.
+- **Cache consistency.** Pause a loader after the authorization snapshot, commit a new version, then release the old loader. Trace which cache key any subsequent reader can use.
+- **Backpressure.** Compare admission limits, rate limits, connection limits and transaction lock contention. Measure rejected requests alongside successful latency.
+- **Reconciliation.** Trace an upload that has published one chunk while its transaction is still open. Explain why an unreferenced file cannot be safely deleted from a live scan.

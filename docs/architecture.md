@@ -62,3 +62,9 @@ The default CLI and explicit local mode use the M1 and M2 metadata adapters. Exp
 Ownership is scoped by the authenticated account UUID. ADMIN can read and update any object. Physical chunk addresses are private to the storage layer. Roles and expiration are validated when authenticating each signed access token. A storage authority marker associates the filesystem root with the selected database identity or local mode.
 
 See the [transaction and recovery ADR](adr/0003-postgresql-authority-and-payload-publication.md) and the [REST API guide](api.md).
+
+## M4 operational controls
+
+Object metadata and history consult a generation-scoped local and Redis cache after PostgreSQL authorizes access. Version metadata is immutable and keyed by verified owner, object, and version. Every write uses the same PostgreSQL conditional update from M3. Redis also holds short-lived rate buckets. Authentication fails closed during Redis outages, while authenticated object requests use an aggregate and per-account local fallback.
+
+The operator reconciliation endpoint checks a read-only metadata snapshot against filesystem objects and stages. Reports separate confirmed integrity violations from transient or aged candidates. See the [cache and recovery ADR](adr/0004-generation-scoped-cache-and-recovery.md).

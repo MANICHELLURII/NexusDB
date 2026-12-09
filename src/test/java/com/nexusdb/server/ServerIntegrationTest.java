@@ -16,6 +16,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -32,6 +33,10 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -51,21 +56,44 @@ class ServerIntegrationTest {
 
     @Container
     static final PostgreSQLContainer<?> DATABASE = new PostgreSQLContainer<>("postgres:16-alpine");
+    @Container
+    static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.4-alpine").withExposedPorts(6379)
+            .waitingFor(Wait.forListeningPort());
     @TempDir static Path store;
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired JdbcClient jdbc;
     @Autowired JwtEncoder tokens;
+    @Autowired StringRedisTemplate redis;
+    @Autowired StoreNamespace namespace;
+    @Autowired RuntimeLimits limits;
+    @Autowired MeterRegistry meters;
+    @Autowired ReconciliationEndpoint reconciliation;
 
     @DynamicPropertySource
     static void configuration(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", DATABASE::getJdbcUrl);
         registry.add("spring.datasource.username", DATABASE::getUsername);
         registry.add("spring.datasource.password", DATABASE::getPassword);
+        registry.add("spring.data.redis.host", ServerIntegrationTest::redisHost);
+        registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
+        registry.add("spring.data.redis.connect-timeout", () -> "2s");
+        registry.add("spring.data.redis.timeout", () -> "750ms");
         registry.add("nexus.storage-root", () -> store.toString());
         registry.add("nexus.max-upload-bytes", () -> LIMIT);
         registry.add("nexus.jwt-key-base64", () -> SIGNING_KEY);
+    }
+
+    private static String redisHost() {
+        return REDIS.getHost().equals("localhost") ? "127.0.0.1" : REDIS.getHost();
+    }
+
+    @BeforeEach
+    void warmRedisConnection() {
+        try (var connection = redis.getRequiredConnectionFactory().getConnection()) {
+            assertEquals("PONG", connection.ping());
+        }
     }
 
     @Test
@@ -256,11 +284,162 @@ class ServerIntegrationTest {
         assertThrows(IOException.class, () -> StoreAuthority.server(store, UUID.randomUUID()));
     }
 
+    @Test
+    void cacheIsOwnershipScopedAndInvalidatesOnCommittedHead() throws Exception {
+        var owner = user();
+        var outsider = user();
+        UUID object = create(owner, "cache");
+        String path = BASE + "/" + object;
+        String before = namespace.prefix() + "cache:OBJECT:" + owner.id() + ":" + object + ":0";
+        mvc.perform(get(path).header(HttpHeaders.AUTHORIZATION, owner.bearer()))
+                .andExpect(header().string(HttpHeaders.ETAG, "\"empty\""));
+        assertNotNull(redis.opsForValue().get(before));
+        double hits = counter("nexus.cache.hit", "kind", "OBJECT", "tier", "local");
+        mvc.perform(get(path).header(HttpHeaders.AUTHORIZATION, owner.bearer())).andExpect(status().isOk());
+        assertTrue(counter("nexus.cache.hit", "kind", "OBJECT", "tier", "local") > hits);
+        mvc.perform(get(path).header(HttpHeaders.AUTHORIZATION, outsider.bearer())).andExpect(status().isNotFound());
+        UUID version = upload(owner, object, "\"empty\"", new byte[]{12, 21, 33}, null);
+        assertNull(redis.opsForValue().get(before));
+        // Simulate an old reader repopulating an obsolete key after the commit.
+        redis.opsForValue().set(before, "unusable old generation");
+        mvc.perform(get(path).header(HttpHeaders.AUTHORIZATION, owner.bearer()))
+                .andExpect(header().string(HttpHeaders.ETAG, quote(version)));
+        mvc.perform(uploadRequest(owner, object, "\"empty\"", new byte[]{21}, null))
+                .andExpect(status().isPreconditionFailed());
+        redis.delete(before);
+
+        var fs = path + "/versions/" + version + "/content";
+        mvc.perform(get(fs).header(HttpHeaders.AUTHORIZATION, owner.bearer())).andExpect(status().isOk());
+        String versionKey = namespace.prefix() + "cache:VERSION:" + owner.id() + ":" + object + ":" + version;
+        assertNotNull(redis.opsForValue().get(versionKey));
+        assertTrue(redis.getExpire(versionKey) > 0);
+        mvc.perform(get(fs).header(HttpHeaders.AUTHORIZATION, outsider.bearer())).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void redisOutageBlocksAuthenticationAndExistingSessionsRecover() throws Exception {
+        var owner = user();
+        UUID object = create(owner, "outage");
+        var docker = org.testcontainers.DockerClientFactory.instance().client();
+        docker.pauseContainerCmd(REDIS.getContainerId()).exec();
+        try {
+            mvc.perform(get(BASE + "/" + object).header(HttpHeaders.AUTHORIZATION, owner.bearer()))
+                    .andExpect(status().isOk());
+            mvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(Map.of("username", owner.name(), "password", PASSWORD))))
+                    .andExpect(status().isServiceUnavailable()).andExpect(header().string(HttpHeaders.RETRY_AFTER, "1"));
+        } finally {
+            docker.unpauseContainerCmd(REDIS.getContainerId()).exec();
+        }
+        for (int attempt = 0; attempt < 20; attempt++) {
+            var response = mvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(Map.of("username", owner.name(), "password", PASSWORD))))
+                    .andReturn().getResponse();
+            if (response.getStatus() == 200) {
+                return;
+            }
+            assertEquals(503, response.getStatus());
+            Thread.sleep(250);
+        }
+        fail("Authentication did not recover");
+    }
+
+    @Test
+    void redisBucketIsAtomicAndHttpRejectionsCarryRetryAfter() throws Exception {
+        String testKey = UUID.randomUUID().toString();
+        var small = new RuntimeLimits(60, 1024, 1, 1, 1000, 4, 1, 10, 10, 5, 300);
+        var bucket = new RequestLimits(redis, small, namespace, meters);
+        var gate = new CountDownLatch(1);
+        var running = new java.util.ArrayList<java.util.concurrent.Future<RequestLimits.Decision>>();
+        try (var pool = Executors.newFixedThreadPool(16)) {
+            for (int i = 0; i < 16; i++) {
+                running.add(pool.submit(() -> {
+                    gate.await();
+                    return bucket.allow(testKey, true);
+                }));
+            }
+            gate.countDown();
+            int allowed = 0;
+            for (var task : running) {
+                var decision = task.get(20, TimeUnit.SECONDS);
+                if (decision.status() == null) {
+                    allowed++;
+                } else {
+                    assertEquals(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS, decision.status());
+                    assertTrue(decision.retryAfter() >= 1);
+                }
+            }
+            assertTrue(allowed >= 4 && allowed <= 5, "Allowed " + allowed + " concurrent requests");
+        }
+
+        var owner = user();
+        String rate = namespace.prefix() + "rate:api:" + owner.id();
+        redis.opsForHash().putAll(rate, Map.of("tokens", "0", "time", Long.toString(System.currentTimeMillis() + 60_000)));
+        try {
+            mvc.perform(get(BASE).header(HttpHeaders.AUTHORIZATION, owner.bearer()))
+                    .andExpect(status().isTooManyRequests()).andExpect(header().string(HttpHeaders.RETRY_AFTER, "1"));
+        } finally {
+            redis.delete(rate);
+        }
+    }
+
+    @Test
+    void reconciliationDetectsConfirmedDamageAndSeparatesUploadCandidates() throws Exception {
+        var owner = user();
+        UUID object = create(owner, "scan");
+        byte[] missing = UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] corrupted = UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        UUID first = upload(owner, object, "\"empty\"", missing, null);
+        UUID second = upload(owner, object, quote(first), corrupted, null);
+        String missingHash = Sha256.hash(missing);
+        String corruptedHash = Sha256.hash(corrupted);
+        Files.delete(chunkPath(missingHash));
+        corrupted[0] ^= 1;
+        Files.write(chunkPath(corruptedHash), corrupted);
+        jdbc.sql("UPDATE manifests SET size = size + 1 WHERE id = (SELECT manifest_id FROM versions WHERE id = :id)")
+                .param("id", second).update();
+
+        var chunks = new com.nexusdb.infrastructure.LocalChunkStore(store);
+        var recent = chunks.put(UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        var older = chunks.put(UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        Files.setLastModifiedTime(chunkPath(older.hash()), java.nio.file.attribute.FileTime.from(
+                Instant.now().minusSeconds(limits.scanGraceSeconds() + 30)));
+        Path stage = Files.createTempFile(store.resolve("chunks"), ".pending-scan-", ".tmp");
+        Files.setLastModifiedTime(stage, java.nio.file.attribute.FileTime.from(
+                Instant.now().minusSeconds(limits.scanGraceSeconds() + 30)));
+
+        var report = reconciliation.scan();
+        assertTrue(report.counts().getOrDefault("MISSING_CHUNK:CONFIRMED", 0L) >= 1);
+        assertTrue(report.counts().getOrDefault("CORRUPTED_CHUNK:CONFIRMED", 0L) >= 1);
+        assertTrue(report.counts().getOrDefault("INCONSISTENT_MANIFEST:CONFIRMED", 0L) >= 1);
+        assertTrue(report.findings().stream().anyMatch(f -> f.item().endsWith(recent.hash())
+                && f.state() == ReconciliationEndpoint.State.POTENTIALLY_TRANSIENT));
+        assertTrue(report.findings().stream().anyMatch(f -> f.item().endsWith(older.hash())
+                && f.state() == ReconciliationEndpoint.State.CANDIDATE));
+        assertTrue(report.findings().stream().anyMatch(f -> f.item().endsWith(stage.getFileName().toString())
+                && f.kind() == ReconciliationEndpoint.Kind.STAGING_FILE));
+        assertTrue(Files.exists(chunkPath(older.hash())) && Files.exists(stage));
+        mvc.perform(get("/actuator/reconciliation").header(HttpHeaders.AUTHORIZATION, owner.bearer()))
+                .andExpect(status().isForbidden());
+    }
+
+    private Path chunkPath(String hash) {
+        return store.resolve("chunks").resolve(hash.substring(0, 2)).resolve(hash.substring(2, 4)).resolve(hash);
+    }
+
+    private double counter(String name, String... tags) {
+        var counter = meters.find(name).tags(tags).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
     private org.springframework.context.ConfigurableApplicationContext restart() {
         return new SpringApplicationBuilder(NexusServer.class).profiles("server")
                 .run("--server.port=0", "--spring.datasource.url=" + DATABASE.getJdbcUrl(),
                         "--spring.datasource.username=" + DATABASE.getUsername(),
                         "--spring.datasource.password=" + DATABASE.getPassword(),
+                        "--spring.data.redis.host=" + redisHost(),
+                        "--spring.data.redis.connect-timeout=2s", "--spring.data.redis.timeout=750ms",
+                        "--spring.data.redis.port=" + REDIS.getMappedPort(6379),
                         "--nexus.storage-root=" + store, "--nexus.jwt-key-base64=" + SIGNING_KEY);
     }
 

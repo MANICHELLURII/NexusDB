@@ -19,6 +19,11 @@ class ApiProblems {
 
     @ExceptionHandler(ApiFailure.class)
     ResponseEntity<ProblemDetail> api(ApiFailure failure, HttpServletRequest request) {
+        if (failure.status == HttpStatus.TOO_MANY_REQUESTS) {
+            return ResponseEntity.status(failure.status).header("Retry-After", "1")
+                    .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                    .body(problem(failure.status, failure.getMessage(), request));
+        }
         return response(failure.status, failure.getMessage(), request);
     }
 
@@ -37,7 +42,7 @@ class ApiProblems {
                         .body(problem(status, status == HttpStatus.NOT_FOUND ? "Resource not found" : "Invalid request", request));
             }
         }
-        LOG.error("Request failed", failure);
+        LOG.error("Request failed ({})", failure.getClass().getSimpleName());
         if (failure instanceof DataAccessResourceFailureException) {
             return response(HttpStatus.SERVICE_UNAVAILABLE, "Metadata storage unavailable", request);
         }

@@ -13,6 +13,9 @@ import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
@@ -32,9 +35,17 @@ class PostgresMetadata implements ServerMetadata {
     private final JdbcClient jdbc;
     private final ObjectRows objects;
 
-    PostgresMetadata(JdbcClient jdbc, ObjectRows objects) {
+    private final MetadataCache cache;
+    private final MeterRegistry meters;
+    private final ApplicationEventPublisher events;
+
+    PostgresMetadata(JdbcClient jdbc, ObjectRows objects, MetadataCache cache, MeterRegistry meters,
+                     ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.objects = objects;
+        this.cache = cache;
+        this.meters = meters;
+        this.events = events;
     }
 
     @Override
@@ -53,8 +64,39 @@ class PostgresMetadata implements ServerMetadata {
 
     @Override
     public ObjectInfo object(Actor actor, UUID object) {
-        return ObjectInfo.from((actor.admin() ? objects.findById(object) : objects.findByIdAndOwnerId(object, actor.id()))
-                .orElseThrow(ApiFailure::missing));
+        var scope = authority(actor, object);
+        return cache.get(MetadataCache.Key.object(scope.owner(), object, scope.generation()), ObjectInfo.class,
+                () -> measure("object", () -> jdbc.sql("SELECT name, created_at FROM objects WHERE id = :id")
+                        .param("id", object).query((row, index) ->
+                                new ObjectInfo(object, row.getString("name"), scope.head(), time(row)))
+                        .optional().orElseThrow(ApiFailure::missing)));
+    }
+
+    @Override
+    public UUID authoritativeHead(Actor actor, UUID object) {
+        return authority(actor, object).head();
+    }
+
+    private Authority authority(Actor actor, UUID object) {
+        return measure("authority", () -> {
+            var query = jdbc.sql("SELECT owner_id, head_version_id, generation FROM objects WHERE id = :id"
+                    + (actor.admin() ? "" : " AND owner_id = :owner")).param("id", object);
+            if (!actor.admin()) {
+                query.param("owner", actor.id());
+            }
+            return query.query((row, index) -> authorityRow(row)).optional().orElseThrow(ApiFailure::missing);
+        });
+    }
+
+    private record Authority(UUID owner, UUID head, long generation) {}
+
+    private static Authority authorityRow(ResultSet row) throws SQLException {
+        return new Authority(row.getObject("owner_id", UUID.class), row.getObject("head_version_id", UUID.class),
+                row.getLong("generation"));
+    }
+
+    private <T> T measure(String operation, Supplier<T> query) {
+        return meters.timer("nexus.db.operations", "operation", operation).record(query);
     }
 
     @Override
@@ -66,50 +108,67 @@ class PostgresMetadata implements ServerMetadata {
 
     @Override
     public Page<VersionInfo> history(Actor actor, UUID object, int page, int size) {
-        object(actor, object);
-        var rows = jdbc.sql(VERSION_QUERY + " ORDER BY v.generation DESC LIMIT :limit OFFSET :offset")
-                .param("object", object).param("limit", size + 1).param("offset", (long) page * size)
-                .query((row, index) -> versionRow(row).info()).list();
-        return new Page<>(List.copyOf(rows.subList(0, Math.min(size, rows.size()))), page, size, rows.size() > size);
+        var scope = authority(actor, object);
+        var key = new MetadataCache.Key(MetadataCache.Kind.HISTORY, scope.owner(), object,
+                scope.generation() + ":" + page + ":" + size);
+        return cache.get(key, cache.historyType(), () -> measure("history", () -> {
+            var rows = jdbc.sql(VERSION_QUERY
+                            + " AND v.generation <= :generation ORDER BY v.generation DESC LIMIT :limit OFFSET :offset")
+                    .param("object", object).param("generation", scope.generation())
+                    .param("limit", size + 1).param("offset", (long) page * size)
+                    .query((row, index) -> versionRow(row).info()).list();
+            return new Page<>(List.copyOf(rows.subList(0, Math.min(size, rows.size()))), page, size, rows.size() > size);
+        }));
     }
 
     @Override
     public VersionData version(Actor actor, UUID object, UUID version) {
-        object(actor, object);
-        return jdbc.sql(VERSION_QUERY + " AND v.id = :id").param("object", object).param("id", version)
-                .query((row, index) -> versionRow(row)).optional().orElseThrow(ApiFailure::missing);
+        var scope = authority(actor, object);
+        var key = new MetadataCache.Key(MetadataCache.Kind.VERSION, scope.owner(), object, version.toString());
+        return cache.get(key, VersionData.class, () -> readVersion(object, version));
+    }
+
+    private VersionData readVersion(UUID object, UUID version) {
+        return measure("version", () -> jdbc.sql(VERSION_QUERY + " AND v.id = :id")
+                .param("object", object).param("id", version)
+                .query((row, index) -> versionRow(row)).optional().orElseThrow(ApiFailure::missing));
     }
 
     @Override
     @Transactional
     public VersionInfo publish(Actor actor, UUID object, UUID expected, FileManifest manifest, String message) {
         UUID id = UUID.randomUUID();
-        long generation = advance(actor, object, expected, id);
+        var advanced = advance(actor, object, expected, id);
         save(manifest);
-        return insertVersion(object, expected, message, id, generation, manifest.id(), manifest.filename(),
-                manifest.size(), manifest.fileHash());
+        var version = insertVersion(object, expected, message, id, advanced.generation(), manifest.id(),
+                manifest.filename(), manifest.size(), manifest.fileHash());
+        events.publishEvent(new MetadataCache.HeadAdvanced(advanced.owner(), object, advanced.generation() - 1));
+        return version;
     }
 
     @Override
     @Transactional
     public VersionInfo rollback(Actor actor, UUID object, UUID expected, UUID target, String message) {
-        VersionData historical = version(actor, object, target);
+        authority(actor, object);
+        VersionData historical = readVersion(object, target);
         UUID id = UUID.randomUUID();
-        long generation = advance(actor, object, expected, id);
+        var advanced = advance(actor, object, expected, id);
         VersionInfo source = historical.info();
-        return insertVersion(object, expected, message, id, generation, historical.manifestId(),
+        var version = insertVersion(object, expected, message, id, advanced.generation(), historical.manifestId(),
                 source.filename(), source.size(), source.sha256());
+        events.publishEvent(new MetadataCache.HeadAdvanced(advanced.owner(), object, advanced.generation() - 1));
+        return version;
     }
 
-    private long advance(Actor actor, UUID object, UUID expected, UUID next) {
-        return jdbc.sql("""
+    private Authority advance(Actor actor, UUID object, UUID expected, UUID next) {
+        return measure("advance", () -> jdbc.sql("""
                 UPDATE objects SET head_version_id = :next, generation = generation + 1
                 WHERE id = :object AND (:admin OR owner_id = :actor)
                   AND head_version_id IS NOT DISTINCT FROM CAST(:expected AS uuid)
-                RETURNING generation
+                RETURNING owner_id, head_version_id, generation
                 """).param("next", next).param("object", object).param("admin", actor.admin())
-                .param("actor", actor.id()).param("expected", expected).query(Long.class).optional()
-                .orElseThrow(ApiFailure::stale);
+                .param("actor", actor.id()).param("expected", expected).query((row, index) -> authorityRow(row)).optional()
+                .orElseThrow(ApiFailure::stale));
     }
 
     private VersionInfo insertVersion(UUID object, UUID expected, String message, UUID id, long generation,
