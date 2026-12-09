@@ -1,0 +1,9 @@
+/target/
+/storage/
+/nexusdb-demo-*/
+/.m2/
+.pending-*.tmp
+*.class
+.idea/
+.vscode/
+*.iml
