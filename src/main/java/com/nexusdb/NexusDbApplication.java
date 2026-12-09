@@ -29,7 +29,11 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 @EnableAutoConfiguration(exclude = {DataSourceAutoConfiguration.class, RedisAutoConfiguration.class,
         RedisRepositoriesAutoConfiguration.class})
 public class NexusDbApplication implements CommandLineRunner {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException {
+        if (args.length > 0 && args[0].equals("storage-node")) {
+            com.nexusdb.distributed.StorageNodeServer.run();
+            return;
+        }
         if (args.length > 0 && args[0].equals("server")) {
             new SpringApplicationBuilder(NexusServer.class).profiles("server").run(Arrays.copyOfRange(args, 1, args.length));
             return;

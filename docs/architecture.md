@@ -68,3 +68,19 @@ See the [transaction and recovery ADR](adr/0003-postgresql-authority-and-payload
 Object metadata and history consult a generation-scoped local and Redis cache after PostgreSQL authorizes access. Version metadata is immutable and keyed by verified owner, object, and version. Every write uses the same PostgreSQL conditional update from M3. Redis also holds short-lived rate buckets. Authentication fails closed during Redis outages, while authenticated object requests use an aggregate and per-account local fallback.
 
 The operator reconciliation endpoint checks a read-only metadata snapshot against filesystem objects and stages. Reports separate confirmed integrity violations from transient or aged candidates. See the [cache and recovery ADR](adr/0004-generation-scoped-cache-and-recovery.md).
+
+## M5 distributed payload mode
+
+```mermaid
+flowchart LR
+    Client -->|public REST and JWT| Coordinator
+    Coordinator -->|metadata, topology, placement and jobs| PostgreSQL
+    Coordinator -->|cache and rate limits| Redis
+    Coordinator -->|internal verified HTTP chunks| A["alpha node volume"]
+    Coordinator -->|internal verified HTTP chunks| B["beta node volume"]
+    Coordinator -->|internal verified HTTP chunks| C["gamma node volume"]
+```
+
+A new chunk uses the current ring. A committed chunk uses its PostgreSQL placement. During a move, the coordinator copies and verifies the target before atomically switching the catalog pointer, and it retains the source file. Downloads and distributed rollbacks verify authoritative content. The versions and manifests remain in PostgreSQL and the public version API is unchanged.
+
+See the [placement ADR](adr/0005-distributed-chunk-placement.md) for complexity and failure windows.

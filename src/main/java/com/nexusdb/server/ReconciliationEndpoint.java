@@ -36,17 +36,20 @@ class ReconciliationEndpoint {
     private final Path root;
     private final RuntimeLimits limits;
     private final MeterRegistry meters;
+    private final org.springframework.beans.factory.ObjectProvider<ClusterOperations> remote;
     private final Semaphore active = new Semaphore(1);
 
     ReconciliationEndpoint(ReconciliationCatalog catalog, ServerSettings settings, RuntimeLimits limits,
-                           MeterRegistry meters) {
+                           MeterRegistry meters, org.springframework.beans.factory.ObjectProvider<ClusterOperations> remote) {
         this.catalog = catalog;
         this.root = settings.storageRoot().toAbsolutePath();
         this.limits = limits;
         this.meters = meters;
+        this.remote = remote;
     }
 
-    enum Kind { ORPHAN_CHUNK, MISSING_CHUNK, CORRUPTED_CHUNK, INCONSISTENT_MANIFEST, STAGING_FILE }
+    enum Kind { ORPHAN_CHUNK, MISSING_CHUNK, CORRUPTED_CHUNK, INCONSISTENT_MANIFEST, STAGING_FILE,
+        MISSING_PLACEMENT, UNAVAILABLE_NODE, INCOMPLETE_MIGRATION, RETAINED_COPY }
     enum State { CONFIRMED, CANDIDATE, POTENTIALLY_TRANSIENT }
     record Finding(Kind kind, State state, String item) {}
     record Report(Instant started, Instant completed, long referencedChunks, Map<String, Long> counts,
@@ -67,10 +70,15 @@ class ReconciliationEndpoint {
             for (var id : snapshot.inconsistentManifests()) {
                 report.add(Kind.INCONSISTENT_MANIFEST, State.CONFIRMED, id.toString());
             }
-            for (ChunkRef ref : snapshot.referenced()) {
-                inspectReferenced(ref, report);
+            var cluster = remote.getIfAvailable();
+            if (cluster == null) {
+                for (ChunkRef ref : snapshot.referenced()) {
+                    inspectReferenced(ref, report);
+                }
+            } else {
+                inspectCluster(cluster, snapshot, cutoff, report);
             }
-            for (String directory : List.of("chunks", "download-spool")) {
+            for (String directory : cluster == null ? List.of("chunks", "download-spool") : List.of("download-spool", "migration-spool")) {
                 Path path = root.resolve(directory);
                 if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
                     Files.walkFileTree(path, new SimpleFileVisitor<>() {
@@ -97,6 +105,62 @@ class ReconciliationEndpoint {
         } finally {
             active.release();
             time.stop(meters.timer("nexus.storage.reconciliation"));
+        }
+    }
+
+    private void inspectCluster(ClusterOperations cluster, ReconciliationCatalog.Snapshot snapshot, Instant cutoff,
+                                Findings report) throws IOException {
+        var unreachable = new java.util.HashSet<String>();
+        for (var node : cluster.catalog.topology().nodes().values()) {
+            try {
+                for (var entry : cluster.client.inventory(node)) {
+                    if (entry.stagingUpdatedMillis() != null) {
+                        report.add(Kind.STAGING_FILE, Instant.ofEpochMilli(entry.stagingUpdatedMillis()).isBefore(cutoff)
+                                ? State.CANDIDATE : State.POTENTIALLY_TRANSIENT, node.id() + "/" + entry.name());
+                    } else {
+                        var location = cluster.catalog.locate(entry.name());
+                        if (location.isEmpty() || (!catalog.nowReferenced(entry.name()) && location.get().node().id().equals(node.id()))) {
+                            report.add(Kind.ORPHAN_CHUNK, State.CANDIDATE, node.id() + "/" + entry.name());
+                        } else if (!location.get().node().id().equals(node.id())) {
+                            report.add(Kind.RETAINED_COPY, State.CANDIDATE, node.id() + "/" + entry.name());
+                        }
+                    }
+                }
+            } catch (com.nexusdb.exception.StorageUnavailableException e) {
+                unreachable.add(node.id());
+                report.add(Kind.UNAVAILABLE_NODE, State.POTENTIALLY_TRANSIENT, node.id());
+            }
+        }
+        for (ChunkRef ref : snapshot.referenced()) {
+            var current = cluster.catalog.locate(ref.hash());
+            if (current.isEmpty()) {
+                report.add(Kind.MISSING_PLACEMENT, State.CONFIRMED, ref.hash());
+                continue;
+            }
+            var placement = current.orElseThrow();
+            if (unreachable.contains(placement.node().id())) {
+                continue;
+            }
+            try {
+                if (!cluster.client.presentAndVerified(placement.node(), ref)) {
+                    var latest = cluster.catalog.locate(ref.hash());
+                    report.add(Kind.MISSING_CHUNK, latest.equals(current)
+                            ? State.CONFIRMED : State.POTENTIALLY_TRANSIENT, ref.hash());
+                }
+            } catch (com.nexusdb.exception.IntegrityException e) {
+                report.add(Kind.CORRUPTED_CHUNK, cluster.catalog.locate(ref.hash()).equals(current)
+                        ? State.CONFIRMED : State.POTENTIALLY_TRANSIENT, ref.hash());
+            } catch (com.nexusdb.exception.StorageUnavailableException e) {
+                unreachable.add(placement.node().id());
+                report.add(Kind.UNAVAILABLE_NODE, State.POTENTIALLY_TRANSIENT, placement.node().id());
+            }
+        }
+        var pending = cluster.catalog.pending();
+        pending.forEach(job -> report.add(Kind.INCOMPLETE_MIGRATION, State.CANDIDATE, job.id().toString()));
+        long extra = cluster.catalog.pendingCount() - pending.size();
+        if (extra > 0) {
+            report.total += extra;
+            report.counts.merge("INCOMPLETE_MIGRATION:CANDIDATE", extra, Long::sum);
         }
     }
 

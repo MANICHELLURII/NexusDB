@@ -9,6 +9,7 @@ import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
+import java.util.List;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -108,7 +109,7 @@ class ServerIntegrationTest {
 
     @Test
     void migrationsAndConstraints() {
-        assertEquals(1, jdbc.sql("SELECT count(*) FROM flyway_schema_history WHERE success").query(Integer.class).single());
+        assertEquals(2, jdbc.sql("SELECT count(*) FROM flyway_schema_history WHERE success").query(Integer.class).single());
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
                 jdbc.sql("INSERT INTO chunks(hash, size) VALUES ('invalid', 0)").update());
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
@@ -430,6 +431,143 @@ class ServerIntegrationTest {
     private double counter(String name, String... tags) {
         var counter = meters.find(name).tags(tags).counter();
         return counter == null ? 0 : counter.count();
+    }
+
+    @Test
+    void distributedPlacementSurvivesRestartAndResumesANetworkInterruptedMove() throws Exception {
+        String database = "m5_" + UUID.randomUUID().toString().replace("-", "");
+        jdbc.sql("CREATE DATABASE " + database).update();
+        Path fixture = Files.createTempDirectory(store, "distributed-");
+        String secret = UUID.randomUUID().toString();
+        var started = new java.util.HashMap<String, com.nexusdb.distributed.StorageNodeServer>();
+        var ports = new java.util.HashMap<String, Integer>();
+        try {
+            for (String name : List.of("alpha", "beta", "gamma")) {
+                var node = startNode(name, fixture, 0, secret);
+                started.put(name, node);
+                ports.put(name, node.port());
+            }
+            String seeds = ports.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .map(entry -> entry.getKey() + "=http://127.0.0.1:" + entry.getValue())
+                    .collect(java.util.stream.Collectors.joining(","));
+            UUID object;
+            UUID chosenVersion;
+            byte[] chosenBytes;
+            long generation;
+            String targetId;
+            try (var context = distributed(database, fixture.resolve("coordinator"), seeds, secret)) {
+                JdbcClient db = context.getBean(JdbcClient.class);
+                var operations = context.getBean(ClusterOperations.class);
+                var catalog = operations.catalog;
+                var engine = context.getBean(com.nexusdb.application.LocalObjectEngine.class);
+                var metadata = context.getBean(ServerMetadata.class);
+                UUID owner = UUID.randomUUID();
+                db.sql("INSERT INTO accounts(id, username, password_hash, role) VALUES(:id,'dist-owner',:hash,'USER')")
+                        .param("id", owner).param("hash", "x".repeat(60)).update();
+                var actor = new Actor(owner, false);
+                object = metadata.create(actor, "distributed").id();
+
+                var ring = catalog.topology();
+                var candidates = new java.util.TreeMap<String, byte[]>();
+                for (int i = 0; i < 10_000 && candidates.size() < 3; i++) {
+                    byte[] payload = ("distributed-" + i).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    String selected = ring.route(Sha256.hash(payload)).orElseThrow().id();
+                    candidates.putIfAbsent(selected, payload);
+                }
+                assertEquals(3, candidates.size());
+                UUID parent = null;
+                var byNode = new java.util.HashMap<String, ServerMetadata.VersionInfo>();
+                for (var entry : candidates.entrySet()) {
+                    var manifest = engine.prepare(new java.io.ByteArrayInputStream(entry.getValue()), "distributed.bin");
+                    var version = metadata.publish(actor, object, parent, manifest, null);
+                    byNode.put(entry.getKey(), version);
+                    parent = version.id();
+                    assertEquals(entry.getKey(), catalog.locate(manifest.chunks().getFirst().hash()).orElseThrow().node().id());
+                }
+                assertEquals(3, catalog.distribution().size());
+                chosenBytes = candidates.get("alpha");
+                chosenVersion = byNode.get("alpha").id();
+                var alpha = ring.nodes().get("alpha");
+                var missing = new byte[]{88, 90, 55};
+                var impossible = new com.nexusdb.core.manifest.FileManifest(UUID.randomUUID(), "absent.bin", missing.length,
+                        Instant.now(), List.of(new com.nexusdb.core.manifest.ChunkRef(Sha256.hash(missing), missing.length)), Sha256.hash(missing));
+                UUID expected = parent;
+                assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                        () -> metadata.publish(actor, object, expected, impossible, null));
+                assertEquals(expected, metadata.authoritativeHead(actor, object));
+
+                generation = catalog.change(new com.nexusdb.distributed.StorageNode(alpha.id(), alpha.address(),
+                        com.nexusdb.distributed.StorageNode.State.DRAINING), ring.generation());
+                var job = catalog.plan("", 100, generation).migrations().stream()
+                        .filter(entry -> entry.source().equals("alpha")).findFirst().orElseThrow();
+                targetId = job.target();
+                started.remove(targetId).close();
+                assertThrows(com.nexusdb.exception.StorageUnavailableException.class, () -> operations.run(job.id()));
+                assertEquals("PENDING", catalog.migration(job.id()).state());
+                assertEquals("alpha", catalog.locate(job.hash()).orElseThrow().node().id());
+                var outageManifest = metadata.load(metadata.version(actor, object, byNode.get(targetId).id()).manifestId());
+                assertThrows(com.nexusdb.exception.StorageUnavailableException.class,
+                        () -> engine.writeVerified(outageManifest, java.io.OutputStream.nullOutputStream()));
+                assertThrows(com.nexusdb.exception.StorageUnavailableException.class,
+                        () -> engine.prepare(new java.io.ByteArrayInputStream(candidates.get(targetId)), "unavailable.bin"));
+                assertEquals(expected, metadata.authoritativeHead(actor, object));
+
+                started.put(targetId, startNode(targetId, fixture, ports.get(targetId), secret));
+                var manifest = metadata.load(metadata.version(actor, object, chosenVersion).manifestId());
+                try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                    var readers = java.util.stream.IntStream.range(0, 6).mapToObj(index -> workers.submit(() -> {
+                        var output = new java.io.ByteArrayOutputStream();
+                        engine.writeVerified(manifest, output);
+                        assertArrayEquals(chosenBytes, output.toByteArray());
+                        return true;
+                    })).toList();
+                    assertEquals("DONE", operations.run(job.id()).state());
+                    for (var reader : readers) {
+                        assertTrue(reader.get(15, TimeUnit.SECONDS));
+                    }
+                }
+                assertEquals("DONE", operations.run(job.id()).state());
+                assertEquals(targetId, catalog.locate(job.hash()).orElseThrow().node().id());
+                assertTrue(operations.client.presentAndVerified(alpha, manifest.chunks().getFirst()));
+            }
+            try (var restarted = distributed(database, fixture.resolve("coordinator"), seeds, secret)) {
+                var operations = restarted.getBean(ClusterOperations.class);
+                assertEquals(generation, operations.catalog.topology().generation());
+                assertEquals(targetId, operations.catalog.locate(Sha256.hash(chosenBytes)).orElseThrow().node().id());
+                assertEquals(com.nexusdb.distributed.StorageNode.State.DRAINING,
+                        operations.catalog.topology().nodes().get("alpha").state());
+                var metadata = restarted.getBean(ServerMetadata.class);
+                UUID owner = restarted.getBean(JdbcClient.class)
+                        .sql("SELECT id FROM accounts WHERE username='dist-owner'").query(UUID.class).single();
+                var historical = metadata.version(new Actor(owner, false), object, chosenVersion);
+                var output = new java.io.ByteArrayOutputStream();
+                restarted.getBean(com.nexusdb.application.LocalObjectEngine.class)
+                        .writeVerified(metadata.load(historical.manifestId()), output);
+                assertArrayEquals(chosenBytes, output.toByteArray());
+            }
+        } finally {
+            started.values().forEach(com.nexusdb.distributed.StorageNodeServer::close);
+        }
+    }
+
+    private static com.nexusdb.distributed.StorageNodeServer startNode(String name, Path fixture, int port, String token)
+            throws IOException {
+        return new com.nexusdb.distributed.StorageNodeServer(name, fixture.resolve(name),
+                new java.net.InetSocketAddress("127.0.0.1", port), token, 4);
+    }
+
+    private org.springframework.context.ConfigurableApplicationContext distributed(String database, Path root,
+                                                                                        String seeds, String secret) {
+        String url = "jdbc:postgresql://" + DATABASE.getHost() + ":" + DATABASE.getMappedPort(5432) + "/" + database;
+        return new SpringApplicationBuilder(NexusServer.class).profiles("server")
+                .run("--server.port=0", "--spring.datasource.url=" + url,
+                        "--spring.datasource.username=" + DATABASE.getUsername(),
+                        "--spring.datasource.password=" + DATABASE.getPassword(),
+                        "--spring.data.redis.host=" + redisHost(), "--spring.data.redis.port=" + REDIS.getMappedPort(6379),
+                        "--spring.data.redis.connect-timeout=2s", "--spring.data.redis.timeout=750ms",
+                        "--nexus.storage-root=" + root, "--nexus.jwt-key-base64=" + SIGNING_KEY,
+                        "--nexus.cluster.enabled=true", "--nexus.cluster.nodes=" + seeds, "--nexus.cluster.secret=" + secret,
+                        "--nexus.cluster.timeout-millis=1500", "--nexus.cluster.connect-millis=500");
     }
 
     private org.springframework.context.ConfigurableApplicationContext restart() {

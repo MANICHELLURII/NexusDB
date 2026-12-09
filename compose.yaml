@@ -1,3 +1,28 @@
+x-storage-node: &storage-node
+  pull_policy: never
+  image: ${NEXUS_IMAGE:-nexusdb:local}
+  entrypoint: ["java", "-jar", "nexusdb.jar", "storage-node"]
+  mem_limit: ${NEXUS_NODE_MEMORY:-256m}
+  cpus: ${NEXUS_NODE_CPUS:-2}
+  networks: [storage-net]
+  environment: &node-env
+    NEXUS_NODE_BIND: 0.0.0.0
+    NEXUS_NODE_ROOT: /var/lib/nexusdb
+    NEXUS_NODE_SECRET: ${NEXUS_NODE_SECRET:?Set NEXUS_NODE_SECRET}
+    NEXUS_NODE_WORKERS: ${NEXUS_NODE_WORKERS:-8}
+    JAVA_TOOL_OPTIONS: ${NEXUS_NODE_JAVA_OPTIONS:--Xmx128m}
+  healthcheck:
+    test:
+      - CMD
+      - bash
+      - -ec
+      - >-
+        exec 3<>/dev/tcp/127.0.0.1/8090;
+        printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3;
+        grep -q '200 OK' <&3
+    interval: 5s
+    timeout: 3s
+    retries: 20
 services:
   postgres:
     image: postgres:16-alpine
@@ -27,8 +52,39 @@ services:
       timeout: 3s
       retries: 20
 
+  storage-a:
+    <<: *storage-node
+    environment:
+      <<: *node-env
+      NEXUS_NODE_ID: alpha
+    volumes: [node-a:/var/lib/nexusdb]
+
+  storage-b:
+    <<: *storage-node
+    environment:
+      <<: *node-env
+      NEXUS_NODE_ID: beta
+    volumes: [node-b:/var/lib/nexusdb]
+
+  storage-c:
+    <<: *storage-node
+    environment:
+      <<: *node-env
+      NEXUS_NODE_ID: gamma
+    volumes: [node-c:/var/lib/nexusdb]
+
+  storage-d:
+    <<: *storage-node
+    profiles: [expansion]
+    environment:
+      <<: *node-env
+      NEXUS_NODE_ID: delta
+    volumes: [node-d:/var/lib/nexusdb]
+
   nexusdb:
+    image: ${NEXUS_IMAGE:-nexusdb:local}
     build: .
+    networks: [default, storage-net]
     mem_limit: ${NEXUS_APP_MEMORY:-1152m}
     cpus: ${NEXUS_APP_CPUS:-12}
     depends_on:
@@ -36,11 +92,24 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+      storage-a:
+        condition: service_healthy
+      storage-b:
+        condition: service_healthy
+      storage-c:
+        condition: service_healthy
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/nexusdb
       SPRING_DATASOURCE_USERNAME: nexusdb
       SPRING_DATASOURCE_PASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD}
       SPRING_DATA_REDIS_HOST: redis
+      NEXUS_DISTRIBUTED: ${NEXUS_DISTRIBUTED:-true}
+      NEXUS_STORAGE_NODES: ${NEXUS_STORAGE_NODES:-alpha=http://storage-a:8090,beta=http://storage-b:8090,gamma=http://storage-c:8090}
+      NEXUS_NODE_SECRET: ${NEXUS_NODE_SECRET:?Set NEXUS_NODE_SECRET}
+      NEXUS_VIRTUAL_NODES: ${NEXUS_VIRTUAL_NODES:-128}
+      NEXUS_NODE_ATTEMPTS: ${NEXUS_NODE_ATTEMPTS:-2}
+      NEXUS_NODE_REQUESTS: ${NEXUS_NODE_REQUESTS:-32}
+      NEXUS_NODE_TIMEOUT_MILLIS: ${NEXUS_NODE_TIMEOUT_MILLIS:-5000}
       NEXUS_JWT_KEY_BASE64: ${NEXUS_JWT_KEY_BASE64:?Set NEXUS_JWT_KEY_BASE64}
       NEXUS_MAX_UPLOAD_BYTES: ${NEXUS_MAX_UPLOAD_BYTES:-536870912}
       NEXUS_MAX_CONCURRENT_TRANSFERS: ${NEXUS_MAX_CONCURRENT_TRANSFERS:-16}
@@ -61,7 +130,7 @@ services:
       NEXUS_API_PER_SECOND: ${NEXUS_API_PER_SECOND:-600}
       NEXUS_OUTAGE_PER_SECOND: ${NEXUS_OUTAGE_PER_SECOND:-200}
       NEXUS_SCAN_GRACE_SECONDS: ${NEXUS_SCAN_GRACE_SECONDS:-300}
-      JAVA_TOOL_OPTIONS: ${NEXUS_JAVA_OPTIONS:--Xmx768m}
+      JAVA_TOOL_OPTIONS: "${NEXUS_JAVA_OPTIONS:--Xmx768m} -Dsun.net.inetaddr.ttl=2 -Dsun.net.inetaddr.negative.ttl=1"
     ports:
       - "127.0.0.1:${NEXUS_HTTP_PORT:-8080}:8080"
     volumes:
@@ -70,3 +139,11 @@ services:
 volumes:
   database:
   storage:
+  node-a:
+  node-b:
+  node-c:
+  node-d:
+
+networks:
+  storage-net:
+    internal: true

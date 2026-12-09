@@ -3,6 +3,8 @@ package com.nexusdb.server;
 import com.nexusdb.application.LocalObjectEngine;
 import com.nexusdb.core.manifest.FileManifest;
 import com.nexusdb.core.version.VersionDiff;
+import com.nexusdb.distributed.RemoteChunkStore;
+import org.springframework.beans.factory.ObjectProvider;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -39,12 +41,15 @@ class ObjectsController {
     private final LocalObjectEngine payload;
     private final ServerSettings settings;
     private final TransferLimits transfers;
+    private final ObjectProvider<RemoteChunkStore> remote;
 
-    ObjectsController(ServerMetadata metadata, LocalObjectEngine payload, ServerSettings settings, TransferLimits transfers) {
+    ObjectsController(ServerMetadata metadata, LocalObjectEngine payload, ServerSettings settings,
+                      TransferLimits transfers, ObjectProvider<RemoteChunkStore> remote) {
         this.metadata = metadata;
         this.payload = payload;
         this.settings = settings;
         this.transfers = transfers;
+        this.remote = remote;
     }
 
     record CreateObject(@NotNull @Pattern(regexp = "[a-z0-9][a-z0-9_-]{0,63}") String name) {}
@@ -134,9 +139,18 @@ class ObjectsController {
     @PostMapping("/{id}/rollback")
     ResponseEntity<ServerMetadata.VersionInfo> rollback(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
             @RequestHeader(value = HttpHeaders.IF_MATCH, required = false) String ifMatch,
-            @Valid @RequestBody Rollback request) {
+            @Valid @RequestBody Rollback request) throws IOException {
         Actor actor = Actor.from(jwt);
         UUID expected = precondition(actor, id, ifMatch);
+        var distributed = remote.getIfAvailable();
+        if (distributed != null) {
+            try (var slot = transfers.enter(actor.id(), "rollback")) {
+                var target = metadata.version(actor, id, request.versionId());
+                for (var chunk : metadata.load(target.manifestId()).chunks().stream().distinct().toList()) {
+                    distributed.verify(chunk);
+                }
+            }
+        }
         return versionCreated(id, metadata.rollback(actor, id, expected, request.versionId(), request.message()));
     }
 

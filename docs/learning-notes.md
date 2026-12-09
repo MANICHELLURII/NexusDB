@@ -27,3 +27,10 @@
 - **Cache consistency.** Pause a loader after the authorization snapshot, commit a new version, then release the old loader. Trace which cache key any subsequent reader can use.
 - **Backpressure.** Compare admission limits, rate limits, connection limits and transaction lock contention. Measure rejected requests alongside successful latency.
 - **Reconciliation.** Trace an upload that has published one chunk while its transaction is still open. Explain why an unreferenced file cannot be safely deleted from a live scan.
+
+## M5 distributed placement
+
+- **Token distribution.** Compare physical and virtual nodes using the same input digests. Calculate standard deviation and the maximum deviation from equal shares.
+- **Placement and topology.** Follow a read before and after adding a node. Identify why membership alone cannot prove where an existing payload resides.
+- **Migration crashes.** Pause before copy, after target verification, and after placement update. Determine which copy a reader uses and how the pending job resumes.
+- **Availability.** Stop the only authoritative node for a chunk. Compare the retryable error with a missing payload on a reachable node. Design the replication and repair policy needed for M6.

@@ -17,6 +17,14 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 class ApiProblems {
     private static final Logger LOG = LoggerFactory.getLogger(ApiProblems.class);
 
+    @ExceptionHandler(com.nexusdb.exception.StorageUnavailableException.class)
+    ResponseEntity<ProblemDetail> storage(com.nexusdb.exception.StorageUnavailableException failure,
+                                          HttpServletRequest request) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "1")
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem(HttpStatus.SERVICE_UNAVAILABLE, "Authoritative storage is temporarily unavailable", request));
+    }
+
     @ExceptionHandler(ApiFailure.class)
     ResponseEntity<ProblemDetail> api(ApiFailure failure, HttpServletRequest request) {
         if (failure.status == HttpStatus.TOO_MANY_REQUESTS) {

@@ -28,21 +28,79 @@ public final class LocalChunkStore implements ChunkStore {
         ChunkRef reference = new ChunkRef(Sha256.hash(snapshot), snapshot.length);
         Path destination = path(reference.hash());
         if (Files.notExists(destination, NOFOLLOW_LINKS)) {
-            Files.createDirectories(destination.getParent());
-            try {
-                AtomicFiles.publishNew(destination, temporary -> Files.write(temporary, snapshot));
-                return reference;
-            } catch (FileAlreadyExistsException e) {
-                // The namespace operation arbitrates concurrent publication.
-            }
+            return publish(reference, destination, temporary -> Files.write(temporary, snapshot));
         }
-        try (var existing = FileChannel.open(destination, NOFOLLOW_LINKS)) {
-            if (existing.size() != reference.size()
-                    || !Sha256.hash(Channels.newInputStream(existing)).equals(reference.hash())) {
-                throw new IntegrityException("Existing chunk is corrupt: " + reference.hash());
-            }
-        }
+        verifyExisting(reference);
         return reference;
+    }
+
+    public ChunkRef putVerified(ChunkRef expected, InputStream source) throws IOException {
+        return publish(expected, path(expected.hash()), temporary -> {
+            var digest = Sha256.digest();
+            int remaining = expected.size();
+            byte[] buffer = new byte[8192];
+            try (var output = Files.newOutputStream(temporary)) {
+                while (remaining > 0) {
+                    int read = source.read(buffer, 0, Math.min(buffer.length, remaining));
+                    if (read == -1) {
+                        throw new IntegrityException("Truncated chunk upload");
+                    }
+                    digest.update(buffer, 0, read);
+                    output.write(buffer, 0, read);
+                    remaining -= read;
+                }
+                if (source.read() != -1 || !Sha256.finish(digest).equals(expected.hash())) {
+                    throw new IntegrityException("Chunk upload failed length or SHA-256 verification");
+                }
+            }
+        });
+    }
+
+    private ChunkRef publish(ChunkRef ref, Path destination, AtomicFiles.Writer writer) throws IOException {
+        Files.createDirectories(destination.getParent());
+        try {
+            AtomicFiles.publishNew(destination, writer);
+        } catch (FileAlreadyExistsException e) {
+            // The namespace operation arbitrates concurrent publication.
+            verifyExisting(ref);
+        }
+        return ref;
+    }
+
+    private void verifyExisting(ChunkRef ref) throws IOException {
+        try (var existing = openVerified(ref.hash())) {
+            if (existing.size() != ref.size()) {
+                throw new IntegrityException("Existing chunk has an incorrect size: " + ref.hash());
+            }
+        }
+    }
+
+    public VerifiedChunk openVerified(String hash) throws IOException {
+        FileChannel channel = FileChannel.open(path(hash), NOFOLLOW_LINKS);
+        InputStream input = Channels.newInputStream(channel);
+        try {
+            long size = channel.size();
+            if (size < 1 || size > com.nexusdb.core.chunking.FixedSizeChunker.MAX_CHUNK_SIZE
+                    || !Sha256.hash(input).equals(hash) || channel.size() != size) {
+                throw new IntegrityException("Stored chunk failed verification: " + hash);
+            }
+            channel.position(0);
+            return new VerifiedChunk((int) size, input);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                channel.close();
+            } catch (IOException close) {
+                failure.addSuppressed(close);
+            }
+            throw failure;
+        }
+    }
+
+    public record VerifiedChunk(int size, InputStream input) implements AutoCloseable {
+        @Override
+        public void close() throws IOException {
+            input.close();
+        }
     }
 
     @Override

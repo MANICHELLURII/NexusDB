@@ -21,6 +21,10 @@ public final class StoreAuthority {
         bind(root, "postgres:" + databaseId, true);
     }
 
+    public static void node(Path root, String id) throws IOException {
+        bind(root, "node:" + id, true);
+    }
+
     private static void bind(Path root, String expected, boolean server) throws IOException {
         Path marker = root.resolve(".nexus-authority");
         try {
