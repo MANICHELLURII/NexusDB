@@ -2,13 +2,30 @@
 
 NexusDB is a local version-controlled content-addressable storage engine for Java 21. It streams files into fixed-size chunks, stores identical chunks once, and persists ordered manifests for verified reconstruction across process restarts.
 
-## Build and run
+## Run the M3 server
+
+Copy `.env.example` to `.env`. Set a random PostgreSQL password and a distinct JWT key made from at least 32 random bytes encoded as Base64. Keep `.env` out of Git.
+
+```powershell
+Copy-Item .env.example .env
+# Fill in the two required values before starting Compose.
+docker compose up --build -d
+Invoke-RestMethod http://localhost:8080/actuator/health/readiness
+```
+
+Open Swagger UI at `http://localhost:8080/swagger-ui.html`. Compose publishes to loopback and retains separate PostgreSQL and payload volumes. For a packaged JAR with an existing PostgreSQL server, set `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `NEXUS_JWT_KEY_BASE64`, and `NEXUS_STORAGE_ROOT`, then run `java -jar target/nexusdb-0.3.0-SNAPSHOT.jar server`. Use a fresh server storage root. Local CLI examples below use local mode by default and also accept the explicit `local` prefix.
+
+The server defaults to a 512 MiB upload ceiling, 16 concurrent transfers, and a 15-minute token lifetime. Override them with `NEXUS_MAX_UPLOAD_BYTES`, `NEXUS_MAX_CONCURRENT_TRANSFERS`, and `NEXUS_TOKEN_TTL`. Run `mvnw.cmd clean verify` with Docker Desktop using Linux containers, or `sh mvnw clean verify` on Linux. The PostgreSQL integration suite fails if Docker is unavailable. Hosted CI runs the full suite on Ubuntu and the local regression suite on Windows.
+
+See the [API reference](docs/api.md), [benchmark results](docs/benchmarks/m3-results.md), and [metadata publication ADR](docs/adr/0003-postgresql-authority-and-payload-publication.md).
+
+## Build and run the local CLI
 
 Run these commands in PowerShell with JDK 21 and `JAVA_HOME` configured.
 
 ```powershell
 .\mvnw.cmd --batch-mode clean verify
-java -jar target/nexusdb-0.1.0-SNAPSHOT.jar demo target
+java -jar target/nexusdb-0.3.0-SNAPSHOT.jar demo target
 ```
 
 On Linux, use `sh mvnw --batch-mode clean verify` and the same Java command. The Wrapper downloads Maven on first use. The demo creates a fresh directory under the supplied parent, ingests two eight-byte files with one shared four-byte chunk, and verifies both restored files. The byte counts use chunk file lengths and exclude manifests, sources, restored files, and filesystem allocation overhead. The Windows verification run measured 16 logical bytes and 12 unique chunk bytes, saving 4 bytes (25%). Both restored files matched their originals byte for byte and by SHA-256.
@@ -16,8 +33,8 @@ On Linux, use `sh mvnw --batch-mode clean verify` and the same Java command. The
 Use separate invocations to store and restore your own file.
 
 ```powershell
-java -jar target/nexusdb-0.1.0-SNAPSHOT.jar put storage .\sample.bin
-java -jar target/nexusdb-0.1.0-SNAPSHOT.jar get storage 'printed-manifest-uuid' .\restored.bin
+java -jar target/nexusdb-0.3.0-SNAPSHOT.jar put storage .\sample.bin
+java -jar target/nexusdb-0.3.0-SNAPSHOT.jar get storage 'printed-manifest-uuid' .\restored.bin
 ```
 
 Replace the UUID placeholder with the ID printed by `put`. An optional final `put` argument sets the chunk size in bytes. The default is 4 MiB. Restore requires an unused destination in an existing directory and fails if that name is already occupied. Storage and restores require hard-link support on the destination filesystem. Chunk sizes range from 1 byte to 16 MiB, and each manifest can reference up to 65,536 chunks.
@@ -27,7 +44,7 @@ Replace the UUID placeholder with the ID printed by `put`. An optional final `pu
 Use `none` as the expected head for a new object. For another commit or a rollback, supply the head UUID you observed. A conflict reports the actual head so you can inspect the new version before retrying. History prints newest first. Checkout requires an unused output path.
 
 ```powershell
-$jar = 'target/nexusdb-0.1.0-SNAPSHOT.jar'
+$jar = 'target/nexusdb-0.3.0-SNAPSHOT.jar'
 java -jar $jar commit storage sample .\sample.bin none 'initial import'
 $first = java -jar $jar head storage sample
 java -jar $jar commit storage sample .\updated.bin $first 'second version'

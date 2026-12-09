@@ -1,0 +1,57 @@
+package com.nexusdb.server;
+
+import jakarta.servlet.http.HttpServletRequest;
+import java.net.URI;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.ErrorResponse;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@RestControllerAdvice
+class ApiProblems {
+    private static final Logger LOG = LoggerFactory.getLogger(ApiProblems.class);
+
+    @ExceptionHandler(ApiFailure.class)
+    ResponseEntity<ProblemDetail> api(ApiFailure failure, HttpServletRequest request) {
+        return response(failure.status, failure.getMessage(), request);
+    }
+
+    @ExceptionHandler({IllegalArgumentException.class, jakarta.validation.ConstraintViolationException.class})
+    ResponseEntity<ProblemDetail> invalid(Exception failure, HttpServletRequest request) {
+        return response(HttpStatus.BAD_REQUEST, "Invalid request parameters", request);
+    }
+
+    @ExceptionHandler(Exception.class)
+    ResponseEntity<ProblemDetail> other(Exception failure, HttpServletRequest request) {
+        if (failure instanceof ErrorResponse error) {
+            var status = HttpStatus.resolve(error.getStatusCode().value());
+            if (status != null && status.is4xxClientError()) {
+                return ResponseEntity.status(status).headers(error.getHeaders())
+                        .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                        .body(problem(status, status == HttpStatus.NOT_FOUND ? "Resource not found" : "Invalid request", request));
+            }
+        }
+        LOG.error("Request failed", failure);
+        if (failure instanceof DataAccessResourceFailureException) {
+            return response(HttpStatus.SERVICE_UNAVAILABLE, "Metadata storage unavailable", request);
+        }
+        return response(HttpStatus.INTERNAL_SERVER_ERROR, "The operation could not be completed", request);
+    }
+
+    private static ResponseEntity<ProblemDetail> response(HttpStatus status, String detail, HttpServletRequest request) {
+        return ResponseEntity.status(status).contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem(status, detail, request));
+    }
+
+    static ProblemDetail problem(HttpStatus status, String detail, HttpServletRequest request) {
+        var problem = ProblemDetail.forStatusAndDetail(status, detail);
+        problem.setInstance(URI.create(request.getRequestURI()));
+        return problem;
+    }
+}

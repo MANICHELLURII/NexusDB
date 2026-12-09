@@ -15,7 +15,9 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - if: runner.os == 'Windows'
-        run: .\mvnw.cmd --batch-mode clean verify
-      - if: runner.os == 'Linux'
+      - name: Windows local regression tests
+        if: runner.os == 'Windows'
+        run: .\mvnw.cmd --batch-mode '-Dtest=*,!ServerIntegrationTest' clean verify
+      - name: Full regression and PostgreSQL integration tests
+        if: runner.os == 'Linux'
         run: sh mvnw --batch-mode clean verify

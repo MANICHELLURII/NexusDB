@@ -1,0 +1,13 @@
+.git
+.gitignore
+.github
+target
+storage
+server-storage
+nexusdb-demo-*
+.env
+.env.*
+docs
+benchmarks
+.idea
+.vscode

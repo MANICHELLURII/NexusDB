@@ -32,22 +32,26 @@ public final class LocalObjectEngine {
     }
 
     public FileManifest ingest(Path source) throws IOException {
-        var references = new ArrayList<ChunkRef>();
-        var fileDigest = Sha256.digest();
+        FileManifest manifest;
         try (var input = Files.newInputStream(source)) {
-            chunker.consume(input, data -> {
-                if (references.size() == FileManifest.MAX_CHUNK_REFERENCES) {
-                    throw new IOException("File exceeds the manifest chunk reference limit: " + source);
-                }
-                references.add(chunks.put(data));
-                fileDigest.update(data);
-            });
+            manifest = prepare(input, source.getFileName().toString());
         }
-        long size = references.stream().mapToLong(ChunkRef::size).sum();
-        var manifest = new FileManifest(UUID.randomUUID(), source.getFileName().toString(), size,
-                Instant.now(), references, Sha256.finish(fileDigest));
         manifests.save(manifest);
         return manifest;
+    }
+
+    public FileManifest prepare(InputStream source, String filename) throws IOException {
+        var references = new ArrayList<ChunkRef>();
+        var fileDigest = Sha256.digest();
+        chunker.consume(source, data -> {
+            if (references.size() == FileManifest.MAX_CHUNK_REFERENCES) {
+                throw new IOException("File exceeds the manifest chunk reference limit");
+            }
+            references.add(chunks.put(data));
+            fileDigest.update(data);
+        });
+        long size = references.stream().mapToLong(ChunkRef::size).sum();
+        return new FileManifest(UUID.randomUUID(), filename, size, Instant.now(), references, Sha256.finish(fileDigest));
     }
 
     public FileManifest reconstruct(UUID id, Path destination) throws IOException {
@@ -57,22 +61,27 @@ public final class LocalObjectEngine {
 
     FileManifest reconstruct(FileManifest manifest, Path destination) throws IOException {
         checkInterrupted();
-        UUID id = manifest.id();
         AtomicFiles.publishNew(destination.toAbsolutePath(), temporary -> {
-            var fileDigest = Sha256.digest();
-            byte[] buffer = new byte[8192];
-            long size = 0;
-            try (var output = new DigestOutputStream(Files.newOutputStream(temporary), fileDigest)) {
-                for (ChunkRef reference : manifest.chunks()) {
-                    size += copyVerifiedChunk(reference, output, buffer);
-                }
+            try (var output = Files.newOutputStream(temporary)) {
+                writeVerified(manifest, output);
             }
-            if (size != manifest.size() || !Sha256.finish(fileDigest).equals(manifest.fileHash())) {
-                throw new IntegrityException("Reconstructed file disagrees with manifest: " + id);
-            }
-            checkInterrupted();
         });
         return manifest;
+    }
+
+    public void writeVerified(FileManifest manifest, OutputStream destination) throws IOException {
+        checkInterrupted();
+        var fileDigest = Sha256.digest();
+        var output = new DigestOutputStream(destination, fileDigest);
+        byte[] buffer = new byte[8192];
+        long size = 0;
+        for (ChunkRef reference : manifest.chunks()) {
+            size += copyVerifiedChunk(reference, output, buffer);
+        }
+        if (size != manifest.size() || !Sha256.finish(fileDigest).equals(manifest.fileHash())) {
+            throw new IntegrityException("Reconstructed file disagrees with manifest: " + manifest.id());
+        }
+        checkInterrupted();
     }
 
     private long copyVerifiedChunk(ChunkRef reference, OutputStream output, byte[] buffer) throws IOException {

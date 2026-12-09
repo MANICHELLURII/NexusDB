@@ -38,6 +38,7 @@ public final class LocalManifestStore implements ManifestStore {
 
     @Override
     public void save(FileManifest manifest) throws IOException {
+        StoreAuthority.local(manifests.getParent());
         Files.createDirectories(manifests);
         AtomicFiles.publishNew(path(manifest.id()), temporary -> {
             try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(temporary)))) {
@@ -60,6 +61,7 @@ public final class LocalManifestStore implements ManifestStore {
 
     @Override
     public FileManifest load(UUID id) throws IOException {
+        StoreAuthority.local(manifests.getParent());
         try (var channel = FileChannel.open(path(id), NOFOLLOW_LINKS);
              var input = new DataInputStream(Channels.newInputStream(channel))) {
             if (input.readInt() != MAGIC || !id.equals(new UUID(input.readLong(), input.readLong()))) {

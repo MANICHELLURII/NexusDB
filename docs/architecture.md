@@ -54,3 +54,11 @@ Version records use the four ASCII bytes NXV1, followed by the version UUID, obj
 History reads from one observed head. Historical operations currently traverse the chain in memory. The version diff aligns chunk references by index. Shared positions are reused or changed, and unmatched tails are added or removed. The additional content-reuse count includes newer references whose chunk occurs anywhere in the older manifest, including repeated references.
 
 See the [reference publication ADR](adr/0002-local-version-references.md) for locking, interruption, orphan records, and durability.
+
+## M3 server mode
+
+The default CLI and explicit local mode use the M1 and M2 metadata adapters. Explicit server mode boots Spring MVC, Security, Flyway, and Spring Data JPA. PostgreSQL holds accounts, objects, versions, manifests, deduplicated chunk metadata, and ordered manifest positions. JPA repositories handle account and object reads. The server metadata repository executes the conditional update and ordered SQL writes in one transaction while reusing the same manifest model and filesystem chunk adapter as local mode.
+
+Ownership is scoped by the authenticated account UUID. ADMIN can read and update any object. Physical chunk addresses are private to the storage layer. Roles and expiration are validated when authenticating each signed access token. A storage authority marker associates the filesystem root with the selected database identity or local mode.
+
+See the [transaction and recovery ADR](adr/0003-postgresql-authority-and-payload-publication.md) and the [REST API guide](api.md).

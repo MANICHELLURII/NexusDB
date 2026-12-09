@@ -55,6 +55,7 @@ public final class LocalVersionStore implements VersionStore {
     @Override
     public Optional<VersionRecord> head(String objectName) throws IOException {
         Path path = referencePath(objectName);
+        StoreAuthority.local(references.getParent());
         UUID id;
         try (var input = new DataInputStream(Files.newInputStream(path, NOFOLLOW_LINKS))) {
             if (input.readInt() != REFERENCE_MAGIC) {
@@ -81,6 +82,7 @@ public final class LocalVersionStore implements VersionStore {
 
     @Override
     public VersionRecord load(UUID id) throws IOException {
+        StoreAuthority.local(versions.getParent());
         try (var channel = FileChannel.open(versionPath(id), NOFOLLOW_LINKS);
              var input = new DataInputStream(new BufferedInputStream(Channels.newInputStream(channel)))) {
             if (channel.size() > MAX_VERSION_BYTES || input.readInt() != VERSION_MAGIC || !id.equals(readId(input))) {
@@ -105,6 +107,7 @@ public final class LocalVersionStore implements VersionStore {
     @Override
     public void compareAndAppend(VersionRecord version) throws IOException {
         String name = version.objectName();
+        StoreAuthority.local(versions.getParent());
         ReentrantLock local = JVM_LOCKS[Math.floorMod(name.hashCode(), JVM_LOCKS.length)];
         try {
             local.lockInterruptibly();

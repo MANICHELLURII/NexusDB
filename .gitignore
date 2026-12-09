@@ -1,9 +1,14 @@
 /target/
 /storage/
+/server-storage/
 /nexusdb-demo-*/
 /.m2/
+.env
+.env.*
+!.env.example
 .pending-*.tmp
 *.class
+__pycache__/
 .idea/
 .vscode/
 *.iml

@@ -13,3 +13,10 @@
 - **Immutable history.** Compare the parent and manifest IDs of a rollback version to see how it reuses historical bytes while recording a new event.
 - **Publication ordering.** Inject a reference-write failure after the record is published. Inspect the orphan and identify which objects an eventual reachability-based collector would need to retain.
 - **Process boundaries.** Compare a JVM lock with an OS file lock. Explain why deleting the lock file during normal operation can break coordination.
+
+## M3 single-node service
+
+- **Transactions and conditional updates.** Trace two updates with the same If-Match header through PostgreSQL row locking and predicate re-evaluation.
+- **Database and filesystem consistency.** Compare a rejected upload, a database rollback, and a missing committed chunk. Identify which recovery actions require a matched metadata and payload backup.
+- **Resource-level authorization.** Compare authentication, ownership lookup, and the write-time authorization predicate. Check which errors can leak resource existence.
+- **Streaming and latency.** Measure the trade-off between streaming an unverified download and verifying a disk spool before sending success. Compare throughput to high-percentile metadata latency under concurrent traffic.

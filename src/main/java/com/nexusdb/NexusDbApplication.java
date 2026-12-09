@@ -9,17 +9,32 @@ import com.nexusdb.core.version.VersionRecord;
 import com.nexusdb.infrastructure.LocalChunkStore;
 import com.nexusdb.infrastructure.LocalManifestStore;
 import com.nexusdb.infrastructure.LocalVersionStore;
+import com.nexusdb.infrastructure.StoreAuthority;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Optional;
+import com.nexusdb.server.NexusServer;
 import java.util.UUID;
 import org.springframework.boot.CommandLineRunner;
-import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 
-@SpringBootApplication
+@SpringBootConfiguration
+@EnableAutoConfiguration(exclude = DataSourceAutoConfiguration.class)
 public class NexusDbApplication implements CommandLineRunner {
     public static void main(String[] args) {
-        try (var context = new SpringApplicationBuilder(NexusDbApplication.class).run(args)) {
+        if (args.length > 0 && args[0].equals("server")) {
+            new SpringApplicationBuilder(NexusServer.class).profiles("server").run(Arrays.copyOfRange(args, 1, args.length));
+            return;
+        }
+        String[] localArgs = args.length > 0 && args[0].equals("local")
+                ? Arrays.copyOfRange(args, 1, args.length) : args;
+        try (var context = new SpringApplicationBuilder(NexusDbApplication.class)
+                .web(WebApplicationType.NONE).run(localArgs)) {
             // The CLI exits after the selected operation.
         }
     }
@@ -120,7 +135,8 @@ public class NexusDbApplication implements CommandLineRunner {
         return new LocalVersionEngine(objects, manifests, new LocalVersionStore(root));
     }
 
-    private static LocalObjectEngine engine(Path root, int chunkSize) {
+    private static LocalObjectEngine engine(Path root, int chunkSize) throws IOException {
+        StoreAuthority.local(root.toAbsolutePath());
         return new LocalObjectEngine(new LocalChunkStore(root), new LocalManifestStore(root),
                 new FixedSizeChunker(chunkSize));
     }

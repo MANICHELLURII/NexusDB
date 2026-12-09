@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: nexusdb
+      POSTGRES_USER: nexusdb
+      POSTGRES_PASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  nexusdb:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/nexusdb
+      SPRING_DATASOURCE_USERNAME: nexusdb
+      SPRING_DATASOURCE_PASSWORD: ${NEXUS_DB_PASSWORD:?Set NEXUS_DB_PASSWORD}
+      NEXUS_JWT_KEY_BASE64: ${NEXUS_JWT_KEY_BASE64:?Set NEXUS_JWT_KEY_BASE64}
+      NEXUS_MAX_UPLOAD_BYTES: ${NEXUS_MAX_UPLOAD_BYTES:-536870912}
+      NEXUS_MAX_CONCURRENT_TRANSFERS: ${NEXUS_MAX_CONCURRENT_TRANSFERS:-16}
+      NEXUS_TOKEN_TTL: ${NEXUS_TOKEN_TTL:-PT15M}
+      JAVA_TOOL_OPTIONS: ${NEXUS_JAVA_OPTIONS:--Xmx768m}
+    ports:
+      - "127.0.0.1:${NEXUS_HTTP_PORT:-8080}:8080"
+    volumes:
+      - storage:/var/lib/nexusdb
+
+volumes:
+  database:
+  storage:
