@@ -50,6 +50,11 @@ class ApiProblems {
                         .body(problem(status, status == HttpStatus.NOT_FOUND ? "Resource not found" : "Invalid request", request));
             }
         }
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.sql.SQLException sql && "NX503".equals(sql.getSQLState())) {
+                return storage(new com.nexusdb.exception.StorageUnavailableException("Replica publication blocked"), request);
+            }
+        }
         LOG.error("Request failed ({})", failure.getClass().getSimpleName());
         if (failure instanceof DataAccessResourceFailureException) {
             return response(HttpStatus.SERVICE_UNAVAILABLE, "Metadata storage unavailable", request);

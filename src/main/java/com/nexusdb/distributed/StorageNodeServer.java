@@ -25,13 +25,20 @@ public final class StorageNodeServer implements AutoCloseable {
     private final String id;
     private final byte[] authorization;
     private final Path chunks;
+    private final boolean maintenance;
     private final LocalChunkStore store;
     private final HttpServer http;
     private final ThreadPoolExecutor workers;
 
     public StorageNodeServer(String id, Path root, InetSocketAddress listen, String secret, int concurrency)
             throws IOException {
-        this.id = StorageNode.requireId(id);
+        this(id, root, listen, secret, concurrency, false);
+    }
+
+    public StorageNodeServer(String id, Path root, InetSocketAddress listen, String secret, int concurrency,
+                             boolean maintenance) throws IOException {
+        this.maintenance = maintenance;
+        this.id =  StorageNode.requireId(id);
         this.authorization = serviceAuthorization(secret);
         if (concurrency < 1 || concurrency > 64) {
             throw new IllegalArgumentException("Node workers must be between 1 and 64");
@@ -60,7 +67,8 @@ public final class StorageNodeServer implements AutoCloseable {
         var node = new StorageNodeServer(env.get("NEXUS_NODE_ID"), Path.of(env.getOrDefault("NEXUS_NODE_ROOT", "node-storage")),
                 new InetSocketAddress(env.getOrDefault("NEXUS_NODE_BIND", "127.0.0.1"),
                         Integer.parseInt(env.getOrDefault("NEXUS_NODE_PORT", "8090"))),
-                env.get("NEXUS_NODE_SECRET"), Integer.parseInt(env.getOrDefault("NEXUS_NODE_WORKERS", "8")));
+                env.get("NEXUS_NODE_SECRET"), Integer.parseInt(env.getOrDefault("NEXUS_NODE_WORKERS", "8")),
+                Boolean.parseBoolean(env.getOrDefault("NEXUS_NODE_MAINTENANCE", "false")));
         Runtime.getRuntime().addShutdownHook(new Thread(node::close, "storage-node-shutdown"));
     }
 
@@ -89,6 +97,7 @@ public final class StorageNodeServer implements AutoCloseable {
                 return;
             }
             exchange.getResponseHeaders().set(ID_HEADER, id);
+            exchange.getResponseHeaders().set("X-Nexus-Node-Mode", maintenance ? "maintenance" : "online");
             if (exchange.getRequestURI().getRawQuery() != null) {
                 status(exchange, 400);
                 return;
@@ -98,6 +107,8 @@ public final class StorageNodeServer implements AutoCloseable {
                     status(exchange, 200);
                 } else if (path.equals(CHUNKS) && method.equals("GET")) {
                     inventory(exchange);
+                } else if (path.startsWith("/internal/staging/") && method.equals("DELETE")) {
+                    deleteStage(exchange, path.substring("/internal/staging/".length()));
                 } else if (path.startsWith(CHUNKS + "/")) {
                     handleChunk(exchange, method, path.substring(CHUNKS.length() + 1));
                 } else {
@@ -119,6 +130,10 @@ public final class StorageNodeServer implements AutoCloseable {
         com.nexusdb.core.hashing.Sha256.requireId(hash);
         switch (method) {
             case "PUT" -> {
+                if (maintenance) {
+                    status(exchange, 503);
+                    return;
+                }
                 var lengths = exchange.getRequestHeaders().get("Content-Length");
                 if (lengths == null || lengths.size() != 1
                         || exchange.getRequestHeaders().containsKey("Transfer-Encoding")) {
@@ -126,7 +141,12 @@ public final class StorageNodeServer implements AutoCloseable {
                     return;
                 }
                 int length = Integer.parseInt(lengths.getFirst());
-                store.putVerified(new ChunkRef(hash, length), exchange.getRequestBody());
+                var ref = new ChunkRef(hash, length);
+                if ("true".equals(exchange.getRequestHeaders().getFirst("X-Nexus-Repair"))) {
+                    store.repairVerified(ref, exchange.getRequestBody());
+                } else {
+                    store.putVerified(ref, exchange.getRequestBody());
+                }
                 status(exchange, 204);
             }
             case "GET", "HEAD" -> {
@@ -141,8 +161,48 @@ public final class StorageNodeServer implements AutoCloseable {
                     }
                 }
             }
+            case "DELETE" -> {
+                if (!maintenance) {
+                    status(exchange, 503);
+                    return;
+                }
+                deleted(exchange, store.delete(hash));
+            }
             default -> status(exchange, 405);
         }
+    }
+
+    private void deleteStage(HttpExchange exchange, String name) throws IOException {
+        if (!maintenance) {
+            status(exchange, 503);
+            return;
+        }
+        if (!name.matches("[.]pending-[0-9]+[.]tmp")) {
+            throw new IllegalArgumentException("Invalid staging identifier");
+        }
+        long bytes = 0;
+        if (Files.isDirectory(chunks, NOFOLLOW_LINKS)) {
+            try (var matches = Files.find(chunks, 3, (path, attrs) ->
+                    attrs.isRegularFile() && path.getFileName().toString().equals(name))) {
+                var paths = matches.limit(2).toList();
+                if (paths.size() > 1) {
+                    throw new IntegrityException("Ambiguous staging identifier");
+                }
+                if (paths.size() == 1) {
+                    Path path = paths.getFirst();
+                    bytes = Files.size(path);
+                    if (!Files.deleteIfExists(path)) {
+                        bytes = 0;
+                    }
+                }
+            }
+        }
+        deleted(exchange, bytes);
+    }
+
+    private static void deleted(HttpExchange exchange, long bytes) throws IOException {
+        exchange.getResponseHeaders().set("X-Nexus-Deleted-Bytes", Long.toString(bytes));
+        status(exchange, 204);
     }
 
     private void inventory(HttpExchange exchange) throws IOException {
@@ -165,7 +225,12 @@ public final class StorageNodeServer implements AutoCloseable {
                     if (relative.getNameCount() == 3 && name.matches("[0-9a-f]{64}")
                             && relative.getName(0).toString().equals(name.substring(0, 2))
                             && relative.getName(1).toString().equals(name.substring(2, 4))) {
-                        exchange.getResponseBody().write((name + "\n").getBytes(StandardCharsets.US_ASCII));
+                        try {
+                            long stamp = Files.getLastModifiedTime(path, NOFOLLOW_LINKS).toMillis();
+                            exchange.getResponseBody().write(("chunk " + stamp + " " + name + "\n").getBytes(StandardCharsets.US_ASCII));
+                        } catch (NoSuchFileException ignored) {
+                            // The inventory is a best-effort snapshot.
+                        }
                     }
                 }
             }

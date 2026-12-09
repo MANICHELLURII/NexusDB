@@ -34,3 +34,10 @@
 - **Placement and topology.** Follow a read before and after adding a node. Identify why membership alone cannot prove where an existing payload resides.
 - **Migration crashes.** Pause before copy, after target verification, and after placement update. Determine which copy a reader uses and how the pending job resumes.
 - **Availability.** Stop the only authoritative node for a chunk. Compare the retryable error with a missing payload on a reachable node. Design the replication and repair policy needed for M6.
+
+## M6 reliability
+
+- **Write acknowledgements.** Trace a partial replica write followed by a failed head update. Identify which facts PostgreSQL can assert and which describe remote state observed earlier.
+- **Read failover.** Corrupt the preferred replica and compare the verified read with complete replica loss. Analyze why a partial stream must be discarded before switching copies.
+- **Lease fencing.** Expire a repair lease while its worker is copying data. Determine why the stale worker cannot publish a location even after it finishes.
+- **Garbage collection.** Use all historical versions as roots. Recheck a candidate after a version adds a reference, and compare database fencing with node write blocking.

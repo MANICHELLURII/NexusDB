@@ -25,15 +25,14 @@ class ClusterOperations {
 
     final PlacementRepository catalog;
     final NodeClient client;
-    private final java.nio.file.Path migrationDirectory;
+    private final com.nexusdb.distributed.RemoteChunkStore replicas;
     private final Semaphore operations = new Semaphore(1);
     private volatile Map<String, Health> observed = Map.of();
 
-    ClusterOperations(PlacementRepository catalog, NodeClient client, com.nexusdb.distributed.RemoteChunkStore initialized,
-                      ServerSettings settings) {
+    ClusterOperations(PlacementRepository catalog, NodeClient client, com.nexusdb.distributed.RemoteChunkStore replicas) {
         this.catalog = catalog;
         this.client = client;
-        this.migrationDirectory = settings.storageRoot().resolve("migration-spool");
+        this.replicas = replicas;
     }
 
     @Scheduled(fixedDelayString = "${nexus.cluster.health-millis:5000}", initialDelayString = "3000")
@@ -43,6 +42,11 @@ class ClusterOperations {
             current.put(node.id(), new Health(client.healthy(node), Instant.now()));
         }
         observed = Map.copyOf(current);
+    }
+
+    boolean reachable(String node) {
+        Health sampled = observed.get(node);
+        return sampled == null || sampled.reachable();
     }
 
     TopologyView view() {
@@ -61,16 +65,19 @@ class ClusterOperations {
             if (!job.state().equals("PENDING")) {
                 return job;
             }
-            var source = catalog.locate(job.hash())
-                    .orElseThrow(() -> new IntegrityException("Migration source placement is absent"));
             var target = catalog.topology().nodes().get(job.target());
             if (target == null || target.state() != StorageNode.State.ACTIVE) {
                 return catalog.finish(id, false);
             }
-            if (!source.node().id().equals(target.id())) {
-                client.copy(source.node(), target, new ChunkRef(job.hash(), job.size()), migrationDirectory);
-            } else if (!client.presentAndVerified(target, source.chunk())) {
-                throw new IntegrityException("Migration target no longer contains its authoritative bytes");
+            var ref = new ChunkRef(job.hash(), job.size());
+            boolean verified;
+            try {
+                verified = client.presentAndVerified(target, ref);
+            } catch (IntegrityException e) {
+                verified = false;
+            }
+            if (!verified) {
+                client.repair(target, ref, replicas.read(job.hash(), target.id()));
             }
             return catalog.finish(id, true);
         } finally {

@@ -1,6 +1,6 @@
 # NexusDB
 
-NexusDB is a local version-controlled content-addressable storage engine for Java 21. It streams files into fixed-size chunks, stores identical chunks once, and persists ordered manifests for verified reconstruction across process restarts.
+NexusDB is a version-controlled content-addressable storage engine for Java 21 with local and distributed modes. It streams files into fixed-size chunks, deduplicates identical chunks, and persists ordered manifests for verified reconstruction across process restarts.
 
 ## Run the server
 
@@ -8,13 +8,13 @@ Copy `.env.example` to `.env`. Set a random PostgreSQL password, a distinct JWT 
 
 ```powershell
 Copy-Item .env.example .env
-# Fill in the two required values before starting Compose.
+# Fill in the three required values before starting Compose.
 docker compose build nexusdb
 docker compose up -d
 Invoke-RestMethod http://localhost:8080/actuator/health/readiness
 ```
 
-Open Swagger UI at `http://localhost:8080/swagger-ui.html`. Compose publishes the coordinator to loopback. PostgreSQL and Redis are private services, and three storage nodes use a separate internal network and their own persistent volumes. For a packaged JAR with existing PostgreSQL and Redis services, set `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `NEXUS_JWT_KEY_BASE64`, and `NEXUS_STORAGE_ROOT`. Set `SPRING_DATA_REDIS_HOST` and `SPRING_DATA_REDIS_PORT` when Redis is on a separate host or port, then run `java -jar target/nexusdb-0.5.0-SNAPSHOT.jar server`. Use a fresh server storage root. Local CLI examples below use local mode by default and also accept the explicit `local` prefix.
+Open Swagger UI at `http://localhost:8080/swagger-ui.html`. Compose publishes the coordinator to loopback. PostgreSQL and Redis are private services, and three storage nodes use a separate internal network and their own persistent volumes. For a packaged JAR with existing PostgreSQL and Redis services, set `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `NEXUS_JWT_KEY_BASE64`, and `NEXUS_STORAGE_ROOT`. Set `SPRING_DATA_REDIS_HOST` and `SPRING_DATA_REDIS_PORT` when Redis is on a separate host or port, then run `java -jar target/nexusdb-0.6.0-SNAPSHOT.jar server`. Use a fresh server storage root. Local CLI examples below use local mode by default and also accept the explicit `local` prefix.
 
 The server defaults to a 512 MiB upload ceiling, 16 concurrent transfers, and a 15-minute token lifetime. Override them with `NEXUS_MAX_UPLOAD_BYTES`, `NEXUS_MAX_CONCURRENT_TRANSFERS`, and `NEXUS_TOKEN_TTL`. Run `mvnw.cmd clean verify` with Docker Desktop using Linux containers, or `sh mvnw clean verify` on Linux. The PostgreSQL and Redis integration suite fails if Docker is unavailable. Hosted CI runs the full suite on Ubuntu and the local regression suite on Windows.
 
@@ -32,13 +32,22 @@ ADMIN operators can inspect `GET /internal/admin/storage/topology`, change node 
 
 See the [M5 benchmark](docs/benchmarks/m5-results.md), [placement and recovery ADR](docs/adr/0005-distributed-chunk-placement.md), and [open M4 performance issues](docs/benchmarks/m4-results.md#open-performance-issues).
 
+
+## Operate replicated storage
+
+Distributed mode defaults to two distinct verified replicas and two write acknowledgements (RF=2, W=2). A deployment can configure RF and W before first M6 startup. Existing M5 payload locations are imported, and background repair fills missing replicas without rewriting version history. A new version requires W acknowledgements for each chunk. Reads can fail over to another verified copy during a node outage.
+
+ADMIN operators can inspect `GET /internal/admin/storage/replicas/{hash}` and `GET /internal/admin/storage/repairs`, and retry a failed job with `POST /internal/admin/storage/repairs/{id}/retry`.
+
+Garbage collection defaults to a dry run. Destructive collection requires a maintenance coordinator, a persisted database barrier, and write-blocked nodes. Review the [recovery runbook](docs/recovery.md) before enabling it. See the [replication ADR](docs/adr/0006-verified-replication-and-maintenance-sweep.md) and [M6 benchmark](docs/benchmarks/m6-results.md).
+
 ## Build and run the local CLI
 
 Run these commands in PowerShell with JDK 21 and `JAVA_HOME` configured.
 
 ```powershell
 .\mvnw.cmd --batch-mode clean verify
-java -jar target/nexusdb-0.5.0-SNAPSHOT.jar demo target
+java -jar target/nexusdb-0.6.0-SNAPSHOT.jar demo target
 ```
 
 On Linux, use `sh mvnw --batch-mode clean verify` and the same Java command. The Wrapper downloads Maven on first use. The demo creates a fresh directory under the supplied parent, ingests two eight-byte files with one shared four-byte chunk, and verifies both restored files. The byte counts use chunk file lengths and exclude manifests, sources, restored files, and filesystem allocation overhead. The Windows verification run measured 16 logical bytes and 12 unique chunk bytes, saving 4 bytes (25%). Both restored files matched their originals byte for byte and by SHA-256.
@@ -46,8 +55,8 @@ On Linux, use `sh mvnw --batch-mode clean verify` and the same Java command. The
 Use separate invocations to store and restore your own file.
 
 ```powershell
-java -jar target/nexusdb-0.5.0-SNAPSHOT.jar put storage .\sample.bin
-java -jar target/nexusdb-0.5.0-SNAPSHOT.jar get storage 'printed-manifest-uuid' .\restored.bin
+java -jar target/nexusdb-0.6.0-SNAPSHOT.jar put storage .\sample.bin
+java -jar target/nexusdb-0.6.0-SNAPSHOT.jar get storage 'printed-manifest-uuid' .\restored.bin
 ```
 
 Replace the UUID placeholder with the ID printed by `put`. An optional final `put` argument sets the chunk size in bytes. The default is 4 MiB. Restore requires an unused destination in an existing directory and fails if that name is already occupied. Storage and restores require hard-link support on the destination filesystem. Chunk sizes range from 1 byte to 16 MiB, and each manifest can reference up to 65,536 chunks.
@@ -57,7 +66,7 @@ Replace the UUID placeholder with the ID printed by `put`. An optional final `pu
 Use `none` as the expected head for a new object. For another commit or a rollback, supply the head UUID you observed. A conflict reports the actual head so you can inspect the new version before retrying. History prints newest first. Checkout requires an unused output path.
 
 ```powershell
-$jar = 'target/nexusdb-0.5.0-SNAPSHOT.jar'
+$jar = 'target/nexusdb-0.6.0-SNAPSHOT.jar'
 java -jar $jar commit storage sample .\sample.bin none 'initial import'
 $first = java -jar $jar head storage sample
 java -jar $jar commit storage sample .\updated.bin $first 'second version'

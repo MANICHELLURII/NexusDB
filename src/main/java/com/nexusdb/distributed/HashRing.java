@@ -33,6 +33,20 @@ public final class HashRing {
         return successor(position(Sha256.requireId(hash)));
     }
 
+    public List<String> route(String hash, int distinct) {
+        long token = position(Sha256.requireId(hash));
+        var selected = new java.util.LinkedHashSet<String>();
+        for (var range : List.of(points.tailMap(token, true), points.headMap(token, false))) {
+            for (String node : range.values()) {
+                selected.add(node);
+                if (selected.size() == distinct) {
+                    return List.copyOf(selected);
+                }
+            }
+        }
+        return List.copyOf(selected);
+    }
+
     Optional<String> successor(long position) {
         var entry = points.ceilingEntry(position);
         if (entry == null) {

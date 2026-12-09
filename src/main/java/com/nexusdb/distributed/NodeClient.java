@@ -82,21 +82,66 @@ public final class NodeClient implements AutoCloseable {
     }
 
     public InputStream open(StorageNode node, ChunkRef ref) throws IOException {
-        return retry(() -> {
-            var response = send(node, "GET", chunkPath(ref), BodyPublishers.noBody());
+        return retry(() -> openOnce(node, ref));
+    }
+
+    public InputStream openOnce(StorageNode node, ChunkRef ref) throws IOException {
+        return openUntil(node, ref, System.nanoTime() + timeout.toNanos());
+    }
+
+    public long failoverDeadline(int replicas) {
+        return System.nanoTime() + timeout.toNanos() * Math.max(2, Math.min(8, replicas));
+    }
+
+    public InputStream openUntil(StorageNode node, ChunkRef ref, long deadline) throws IOException {
+        var response = send(node, "GET", chunkPath(ref), BodyPublishers.noBody(), false, deadline);
+        try {
+            if (response.status() == 404) {
+                throw new java.nio.file.NoSuchFileException("Replica missing");
+            }
+            require(response, node, 200);
+            requireLength(response, ref);
+            return new VerifiedResponse(response.body(), ref);
+        } catch (IOException | RuntimeException e) {
             try {
-                require(response, node, 200);
-                requireLength(response, ref);
-                return new VerifiedResponse(response.body(), ref);
-            } catch (IOException | RuntimeException e) {
-                try {
-                    response.close();
-                } catch (IOException close) {
-                    e.addSuppressed(close);
-                }
-                throw e;
+                response.close();
+            } catch (IOException close) {
+                e.addSuppressed(close);
+            }
+            throw e;
+        }
+    }
+
+    public void repair(StorageNode node, ChunkRef ref, byte[] bytes) throws IOException {
+        retry(() -> {
+            try (var response = send(node, "PUT", chunkPath(ref), BodyPublishers.ofByteArray(bytes), true)) {
+                require(response, node, 204);
+                return null;
             }
         });
+    }
+
+    public boolean maintenance(StorageNode node) throws IOException {
+        try (var response = send(node, "GET", "/internal/health", BodyPublishers.noBody())) {
+            require(response, node, 200);
+            return response.maintenance();
+        }
+    }
+
+    public long delete(StorageNode node, String kind, String item) throws IOException {
+        String path;
+        if (kind.equals("CHUNK")) {
+            path = StorageNodeServer.CHUNKS + "/" + Sha256.requireId(item);
+        } else {
+            if (!item.matches("[.]pending-[0-9]+[.]tmp")) {
+                throw new IllegalArgumentException("Invalid staging identifier");
+            }
+            path = "/internal/staging/" + item;
+        }
+        try (var response = send(node, "DELETE", path, BodyPublishers.noBody())) {
+            require(response, node, 204);
+            return response.deleted();
+        }
     }
 
     public boolean presentAndVerified(StorageNode node, ChunkRef ref) throws IOException {
@@ -120,7 +165,7 @@ public final class NodeClient implements AutoCloseable {
         }
     }
 
-    public record InventoryEntry(String name, Long stagingUpdatedMillis) {}
+    public record InventoryEntry(String name, Long stagingUpdatedMillis, long updatedMillis) {}
 
     public List<InventoryEntry> inventory(StorageNode node) throws IOException {
         return retry(() -> {
@@ -137,9 +182,13 @@ public final class NodeClient implements AutoCloseable {
                         if (fields.length != 3 || !fields[2].matches("[.]pending-[0-9]+[.]tmp")) {
                             throw new IntegrityException("Invalid storage staging inventory");
                         }
-                        items.add(new InventoryEntry(fields[2], Long.parseLong(fields[1])));
+                        items.add(new InventoryEntry(fields[2], Long.parseLong(fields[1]), Long.parseLong(fields[1])));
                     } else {
-                        items.add(new InventoryEntry(Sha256.requireId(line), null));
+                        String[] fields = line.split(" ", 3);
+                        if (fields.length != 3 || !fields[0].equals("chunk")) {
+                            throw new IntegrityException("Invalid chunk inventory");
+                        }
+                        items.add(new InventoryEntry(Sha256.requireId(fields[2]), null, Long.parseLong(fields[1])));
                     }
                 }
                 return List.copyOf(items);
@@ -151,11 +200,22 @@ public final class NodeClient implements AutoCloseable {
 
     private WireResponse send(StorageNode node, String method, String path, HttpRequest.BodyPublisher body)
             throws IOException {
+        return send(node, method, path, body, false);
+    }
+
+    private WireResponse send(StorageNode node, String method, String path, HttpRequest.BodyPublisher body,
+                              boolean repair) throws IOException {
+        return send(node, method, path, body, repair, System.nanoTime() + timeout.toNanos());
+    }
+
+    private WireResponse send(StorageNode node, String method, String path, HttpRequest.BodyPublisher body,
+                              boolean repair, long budget) throws IOException {
+        long deadline = System.nanoTime() + Math.min(timeout.toNanos(), budget - System.nanoTime());
         if (node.state() == StorageNode.State.UNAVAILABLE) {
             throw new StorageUnavailableException("Authoritative storage node is unavailable");
         }
         try {
-            if (!permits.tryAcquire(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+            if (!permits.tryAcquire(remaining(deadline), TimeUnit.NANOSECONDS)) {
                 throw new StorageUnavailableException("Internal storage transport is busy");
             }
         } catch (InterruptedException e) {
@@ -163,16 +223,25 @@ public final class NodeClient implements AutoCloseable {
         }
         boolean handedOff = false;
         try {
-            var request = HttpRequest.newBuilder(node.address().resolve(path)).timeout(timeout)
-                    .header("Authorization", authorization).method(method, body).build();
-            var response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            var request = HttpRequest.newBuilder(node.address().resolve(path)).timeout(Duration.ofNanos(remaining(deadline)))
+                    .header("Authorization", authorization).method(method, body);
+            if (repair) {
+                request.header("X-Nexus-Repair", "true");
+            }
+            var response = http.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
             if (!node.id().equals(response.headers().firstValue(StorageNodeServer.ID_HEADER).orElse(""))) {
                 response.body().close();
                 throw new StorageUnavailableException("Storage node identity or credentials could not be verified");
             }
-            var download = new TimedBody(response.body());
+            if (deadline - System.nanoTime() <= 0) {
+                response.body().close();
+                throw new StorageUnavailableException("Storage request exceeded its deadline");
+            }
+            var download = new TimedBody(response.body(), deadline);
             handedOff = true;
-            return new WireResponse(response.statusCode(), response.headers().firstValueAsLong("Content-Length"), download);
+            return new WireResponse(response.statusCode(), response.headers().firstValueAsLong("Content-Length"), download,
+                    response.headers().firstValue("X-Nexus-Node-Mode").filter("maintenance"::equals).isPresent(),
+                    response.headers().firstValueAsLong("X-Nexus-Deleted-Bytes").orElse(0));
         } catch (InterruptedException e) {
             throw interrupted(e);
         } catch (IOException e) {
@@ -182,6 +251,14 @@ public final class NodeClient implements AutoCloseable {
                 permits.release();
             }
         }
+    }
+
+    private static long remaining(long deadline) throws StorageUnavailableException {
+        long nanos = deadline - System.nanoTime();
+        if (nanos <= 0) {
+            throw new StorageUnavailableException("Storage request exceeded its deadline");
+        }
+        return nanos;
     }
 
     private static void require(WireResponse response, StorageNode node, int expected) throws IOException {
@@ -228,7 +305,7 @@ public final class NodeClient implements AutoCloseable {
         private final java.util.concurrent.ScheduledFuture<?> timer;
         private volatile boolean timedOut;
 
-        TimedBody(InputStream body) {
+        TimedBody(InputStream body, long deadline) {
             super(body);
             timer = deadlines.schedule(() -> {
                 timedOut = true;
@@ -237,7 +314,7 @@ public final class NodeClient implements AutoCloseable {
                 } catch (IOException ignored) {
                     // The application reader receives a retryable deadline failure.
                 }
-            }, timeout.toMillis(), TimeUnit.MILLISECONDS);
+            }, Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         }
 
         @Override
@@ -313,7 +390,7 @@ public final class NodeClient implements AutoCloseable {
         }
     }
 
-    private record WireResponse(int status, java.util.OptionalLong length, InputStream body) implements AutoCloseable {
+    private record WireResponse(int status, java.util.OptionalLong length, InputStream body, boolean maintenance, long deleted) implements AutoCloseable {
         @Override
         public void close() throws IOException { body.close(); }
     }

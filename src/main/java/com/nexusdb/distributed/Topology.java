@@ -29,6 +29,10 @@ public final class Topology {
     public int virtualNodes() { return virtualNodes; }
     public Map<String, StorageNode> nodes() { return nodes; }
 
+    public java.util.List<StorageNode> route(String chunkHash, int replicas) {
+        return ring.route(chunkHash, replicas).stream().map(nodes::get).toList();
+    }
+
     public Optional<StorageNode> route(String chunkHash) {
         return ring.route(chunkHash).map(nodes::get);
     }

@@ -18,10 +18,36 @@ class ClusterConfiguration {
                 Duration.ofMillis(settings.timeoutMillis()), settings.attempts(), settings.maxRequests());
     }
 
-    @Bean
+    @Bean(destroyMethod = "close")
+    CoordinatorVolumeLease coordinatorVolumeLease(ServerSettings settings, StoreNamespace namespace) throws java.io.IOException {
+        return new CoordinatorVolumeLease(settings.storageRoot().toAbsolutePath());
+    }
+
+    @Bean(destroyMethod = "close")
     RemoteChunkStore remoteChunkStore(PlacementRepository catalog, NodeClient client, ClusterSettings settings,
-                                     StoreNamespace namespace) {
+                                     CoordinatorVolumeLease lease) {
         catalog.initialize(settings);
-        return new RemoteChunkStore(catalog, client);
+        return new RemoteChunkStore(catalog, client, settings.replicationFactor(), settings.writeQuorum(), settings.writeWorkers());
+    }
+
+    @Bean
+    org.springframework.web.servlet.config.annotation.WebMvcConfigurer maintenanceAdmission(
+            PlacementRepository catalog, ClusterSettings settings) {
+        return new org.springframework.web.servlet.config.annotation.WebMvcConfigurer() {
+            @Override
+            public void addInterceptors(org.springframework.web.servlet.config.annotation.InterceptorRegistry registry) {
+                registry.addInterceptor(new org.springframework.web.servlet.HandlerInterceptor() {
+                    @Override
+                    public boolean preHandle(jakarta.servlet.http.HttpServletRequest request,
+                                             jakarta.servlet.http.HttpServletResponse response, Object handler)
+                            throws com.nexusdb.exception.StorageUnavailableException {
+                        if (settings.maintenance() || catalog.inMaintenance()) {
+                            throw new com.nexusdb.exception.StorageUnavailableException("Storage maintenance is active");
+                        }
+                        return true;
+                    }
+                }).addPathPatterns("/api/v1/objects", "/api/v1/objects/**");
+            }
+        };
     }
 }

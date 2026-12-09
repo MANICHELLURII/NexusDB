@@ -20,8 +20,17 @@ import org.springframework.web.bind.annotation.*;
 @ConditionalOnProperty(name = "nexus.cluster.enabled", havingValue = "true")
 class ClusterAdminController {
     private final ClusterOperations operations;
+    private final RepairRepository repairs;
+    private final ReplicaRepairWorker worker;
+    private final GarbageCollector garbage;
+    private final ClusterSettings settings;
 
-    ClusterAdminController(ClusterOperations operations) {
+    ClusterAdminController(ClusterOperations operations, RepairRepository repairs, ReplicaRepairWorker worker,
+                           GarbageCollector garbage, ClusterSettings settings) {
+        this.repairs = repairs;
+        this.worker = worker;
+        this.garbage = garbage;
+        this.settings = settings;
         this.operations = operations;
     }
 
@@ -61,5 +70,41 @@ class ClusterAdminController {
     @PostMapping("/migrations/{id}")
     PlacementRepository.Migration run(@PathVariable UUID id) throws IOException {
         return operations.run(id);
+    }
+
+    @GetMapping("/replicas/{hash}")
+    java.util.List<com.nexusdb.distributed.PlacementCatalog.Replica> replicas(@PathVariable String hash) {
+        return operations.catalog.replicas(Sha256.requireId(hash));
+    }
+
+    @GetMapping("/repairs")
+    java.util.List<RepairRepository.Job> repairs() {
+        return repairs.report();
+    }
+
+    @PostMapping("/repairs/run")
+    Map<String, Integer> repairPass() {
+        operations.catalog.requireOnline();
+        return Map.of("completed", worker.tick());
+    }
+
+    @PostMapping("/repairs/{id}/retry")
+    Map<String, Boolean> retry(@PathVariable UUID id) {
+        return Map.of("queued", repairs.retryFailed(id));
+    }
+
+    @PostMapping("/gc")
+    GarbageCollector.Report collect(@RequestParam(defaultValue = "true") boolean dryRun,
+                                    @RequestParam(defaultValue = "256") @Min(1) @Max(1000) int limit) throws IOException {
+        return garbage.collect(dryRun, limit);
+    }
+
+    @PostMapping("/maintenance/end")
+    Map<String, Boolean> endMaintenance() {
+        if (!settings.maintenance()) {
+            throw new ApiFailure(org.springframework.http.HttpStatus.CONFLICT, "Use a maintenance coordinator");
+        }
+        operations.catalog.endMaintenance();
+        return Map.of("maintenance", false);
     }
 }

@@ -109,7 +109,7 @@ class ServerIntegrationTest {
 
     @Test
     void migrationsAndConstraints() {
-        assertEquals(2, jdbc.sql("SELECT count(*) FROM flyway_schema_history WHERE success").query(Integer.class).single());
+        assertEquals(3, jdbc.sql("SELECT count(*) FROM flyway_schema_history WHERE success").query(Integer.class).single());
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
                 jdbc.sql("INSERT INTO chunks(hash, size) VALUES ('invalid', 0)").update());
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
@@ -567,7 +567,215 @@ class ServerIntegrationTest {
                         "--spring.data.redis.connect-timeout=2s", "--spring.data.redis.timeout=750ms",
                         "--nexus.storage-root=" + root, "--nexus.jwt-key-base64=" + SIGNING_KEY,
                         "--nexus.cluster.enabled=true", "--nexus.cluster.nodes=" + seeds, "--nexus.cluster.secret=" + secret,
-                        "--nexus.cluster.timeout-millis=1500", "--nexus.cluster.connect-millis=500");
+                        "--nexus.cluster.timeout-millis=1500", "--nexus.cluster.connect-millis=500",
+                        "--nexus.cluster.replication-factor=1", "--nexus.cluster.write-quorum=1",
+                        "--nexus.cluster.repair-enabled=false");
+    }
+
+    @Test
+    void replicaFailureRepairAndMaintenanceCollectionPreserveHistory() throws Exception {
+        String database = "m6_" + UUID.randomUUID().toString().replace("-", "");
+        jdbc.sql("CREATE DATABASE " + database).update();
+        Path fixture = Files.createTempDirectory(store, "replicated-");
+        String secret = UUID.randomUUID().toString();
+        var running = new java.util.HashMap<String, com.nexusdb.distributed.StorageNodeServer>();
+        var ports = new java.util.TreeMap<String, Integer>();
+        byte[] original = "replicated historical content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String hash = Sha256.hash(original);
+        byte[] later = "replicated newer content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] orphan = {5, 18, 62, 100};
+        String orphanHash = Sha256.hash(orphan);
+        String orphanNode = "gamma";
+        UUID owner = UUID.randomUUID();
+        Actor actor = new Actor(owner, false);
+        UUID object;
+        UUID first;
+        UUID second;
+        String primary;
+        String partner;
+        UUID abandonedJob;
+        try {
+            for (String node : List.of("alpha", "beta", "gamma")) {
+                var server = startNode(node, fixture, 0, secret);
+                running.put(node, server);
+                ports.put(node, server.port());
+            }
+            String seeds = ports.entrySet().stream().map(entry -> entry.getKey() + "=http://127.0.0.1:" + entry.getValue())
+                    .collect(java.util.stream.Collectors.joining(","));
+            try (var online = replicated(database, fixture, seeds, secret, false)) {
+                var db = online.getBean(JdbcClient.class);
+                var metadata = online.getBean(ServerMetadata.class);
+                var placements = online.getBean(PlacementRepository.class);
+                var objects = online.getBean(com.nexusdb.application.LocalObjectEngine.class);
+                var operations = online.getBean(ClusterOperations.class);
+                var jobs = online.getBean(RepairRepository.class);
+                db.sql("INSERT INTO accounts(id,username,password_hash,role) VALUES(:id,'replica-owner',:hash,'USER')")
+                        .param("id", owner).param("hash", "x".repeat(60)).update();
+                object = metadata.create(actor, "replicated").id();
+                var targets = placements.topology().route(hash, 2);
+                String firstTarget = targets.getFirst().id();
+                running.remove(firstTarget).close();
+                assertThrows(com.nexusdb.exception.StorageUnavailableException.class,
+                        () -> objects.prepare(new java.io.ByteArrayInputStream(original), "original.bin"));
+                assertEquals(1, placements.replicas(hash).size());
+                assertNull(metadata.authoritativeHead(actor, object));
+                assertEquals(0, db.sql("SELECT count(*) FROM versions").query(Integer.class).single());
+
+                var ref = new com.nexusdb.core.manifest.ChunkRef(hash, original.length);
+                var incomplete = new com.nexusdb.core.manifest.FileManifest(UUID.randomUUID(), "no-ack.bin",
+                        original.length, Instant.now(), List.of(ref), hash);
+                assertThrows(org.springframework.dao.DataAccessException.class,
+                        () -> metadata.publish(actor, object, null, incomplete, null));
+                assertNull(metadata.authoritativeHead(actor, object));
+
+                running.put(firstTarget, startNode(firstTarget, fixture, ports.get(firstTarget), secret));
+                var manifest = objects.prepare(new java.io.ByteArrayInputStream(original), "original.bin");
+                first = metadata.publish(actor, object, null, manifest, null).id();
+                assertEquals(2, placements.replicas(hash).stream().map(r -> r.node().id()).distinct().count());
+                primary = placements.locate(hash).orElseThrow().node().id();
+                partner = targets.stream().map(com.nexusdb.distributed.StorageNode::id)
+                        .filter(node -> !node.equals(primary)).findFirst().orElseThrow();
+
+                running.remove(primary).close();
+                assertContent(objects, manifest, original);
+                assertTrue(placements.replicas(hash).stream().anyMatch(r -> r.node().id().equals(primary)
+                        && r.state() == com.nexusdb.distributed.PlacementCatalog.ReplicaState.UNREACHABLE));
+                running.remove(partner).close();
+                assertThrows(com.nexusdb.exception.StorageUnavailableException.class,
+                        () -> objects.writeVerified(manifest, java.io.OutputStream.nullOutputStream()));
+                running.put(primary, startNode(primary, fixture, ports.get(primary), secret));
+                running.put(partner, startNode(partner, fixture, ports.get(partner), secret));
+
+                Path primaryPath = nodeChunk(fixture, primary, hash);
+                var corrupt = original.clone();
+                corrupt[0] ^= 1;
+                Files.write(primaryPath, corrupt);
+                for (var replica : placements.replicas(hash)) {
+                    placements.observe(replica, com.nexusdb.distributed.PlacementCatalog.ReplicaState.READY);
+                }
+                assertContent(objects, manifest, original);
+                assertTrue(placements.replicas(hash).stream().anyMatch(r -> r.node().id().equals(primary)
+                        && r.state() == com.nexusdb.distributed.PlacementCatalog.ReplicaState.CORRUPT));
+                jobs.enqueue(hash, primary, placements.topology().generation());
+                var claimed = jobs.claim().orElseThrow();
+                abandonedJob = claimed.id();
+                assertTrue(jobs.claim().isEmpty());
+
+                var client = operations.client;
+                var orphanRef = new com.nexusdb.core.manifest.ChunkRef(orphanHash, orphan.length);
+                client.put(placements.topology().nodes().get(orphanNode), orphanRef, orphan);
+                Path staging = fixture.resolve(orphanNode).resolve("chunks").resolve(".pending-123456.tmp");
+                Files.write(staging, new byte[]{1, 2, 3});
+                var gc = online.getBean(GarbageCollector.class);
+                try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                    var upload = executor.submit(() -> metadata.publish(actor, object, first,
+                            objects.prepare(new java.io.ByteArrayInputStream(later), "later.bin"), null).id());
+                    var report = gc.collect(true, 256);
+                    assertTrue(report.dryRun());
+                    assertEquals(0, report.reclaimedBytes());
+                    assertTrue(Files.exists(nodeChunk(fixture, orphanNode, orphanHash)));
+                    second = upload.get(15, TimeUnit.SECONDS);
+                }
+                assertThrows(ApiFailure.class, () -> gc.collect(false, 256));
+            }
+
+            try (var resumed = replicated(database, fixture, seeds, secret, false)) {
+                var db = resumed.getBean(JdbcClient.class);
+                var jobs = resumed.getBean(RepairRepository.class);
+                var placements = resumed.getBean(PlacementRepository.class);
+                var worker = resumed.getBean(ReplicaRepairWorker.class);
+                db.sql("UPDATE replica_repairs SET lease_until=now()-interval '1 second' WHERE id=:id")
+                        .param("id", abandonedJob).update();
+                assertTrue(worker.tick() >= 1);
+                assertEquals(hash, Sha256.hash(Files.readAllBytes(nodeChunk(fixture, primary, hash))));
+                assertEquals("DONE", db.sql("SELECT state FROM replica_repairs WHERE id=:id")
+                        .param("id", abandonedJob).query(String.class).single());
+                assertEquals(2, db.sql("SELECT attempts FROM replica_repairs WHERE id=:id")
+                        .param("id", abandonedJob).query(Integer.class).single());
+
+                var before = placements.topology();
+                var primaryNode = before.nodes().get(primary);
+                long generation = placements.change(new com.nexusdb.distributed.StorageNode(primary,
+                        primaryNode.address(), com.nexusdb.distributed.StorageNode.State.DRAINING), before.generation());
+                var plan = placements.plan("", 100, generation).migrations().stream()
+                        .filter(job -> job.hash().equals(hash)).findFirst().orElseThrow();
+                try (var tasks = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                    var moved = tasks.submit(() -> resumed.getBean(ClusterOperations.class).run(plan.id()));
+                    var repaired = tasks.submit(worker::tick);
+                    assertEquals("DONE", moved.get(15, TimeUnit.SECONDS).state());
+                    repaired.get(15, TimeUnit.SECONDS);
+                }
+                assertTrue(placements.replicas(hash).stream().filter(r ->
+                        r.state() == com.nexusdb.distributed.PlacementCatalog.ReplicaState.READY).count() >= 2);
+            }
+
+            for (String node : ports.keySet()) {
+                if (!node.equals(orphanNode)) {
+                    running.remove(node).close();
+                    running.put(node, maintenanceNode(fixture, node, ports.get(node), secret));
+                }
+            }
+            try (var maintenance = replicated(database, fixture, seeds, secret, true)) {
+                var db = maintenance.getBean(JdbcClient.class);
+                var gc = maintenance.getBean(GarbageCollector.class);
+                var sweep = maintenance.getBean(SweepCatalog.class);
+                assertThrows(ApiFailure.class, () -> gc.collect(false, 256));
+                var pending = sweep.eligible(256).stream().filter(i -> i.name().equals(orphanHash) && i.node().equals(orphanNode))
+                        .findFirst().orElseThrow();
+                assertTrue(sweep.delete(pending).failed());
+                running.remove(orphanNode).close();
+                running.put(orphanNode, maintenanceNode(fixture, orphanNode, ports.get(orphanNode), secret));
+
+                var result = gc.collect(false, 256);
+                assertTrue(result.reclaimedBytes() >= orphan.length + 3);
+                assertEquals(0, result.failures());
+                assertFalse(Files.exists(nodeChunk(fixture, orphanNode, orphanHash)));
+                assertEquals(java.util.Set.of("FAILED", "DELETED"), new java.util.HashSet<>(db.sql(
+                        "SELECT outcome FROM gc_audit WHERE item=:hash").param("hash", orphanHash).query(String.class).list()));
+                var objects = maintenance.getBean(com.nexusdb.application.LocalObjectEngine.class);
+                var metadata = maintenance.getBean(ServerMetadata.class);
+                assertContent(objects, metadata.load(metadata.version(actor, object, first).manifestId()), original);
+                assertContent(objects, metadata.load(metadata.version(actor, object, second).manifestId()), later);
+                maintenance.getBean(PlacementRepository.class).endMaintenance();
+            }
+        } finally {
+            running.values().forEach(com.nexusdb.distributed.StorageNodeServer::close);
+        }
+    }
+
+    private static Path nodeChunk(Path root, String node, String hash) {
+        return root.resolve(node).resolve("chunks").resolve(hash.substring(0, 2))
+                .resolve(hash.substring(2, 4)).resolve(hash);
+    }
+
+    private static void assertContent(com.nexusdb.application.LocalObjectEngine objects,
+                                      com.nexusdb.core.manifest.FileManifest manifest, byte[] expected) throws IOException {
+        var output = new java.io.ByteArrayOutputStream();
+        objects.writeVerified(manifest, output);
+        assertEquals(Sha256.hash(expected), Sha256.hash(output.toByteArray()));
+    }
+
+    private static com.nexusdb.distributed.StorageNodeServer maintenanceNode(Path root, String node, int port, String token)
+            throws IOException {
+        return new com.nexusdb.distributed.StorageNodeServer(node, root.resolve(node),
+                new java.net.InetSocketAddress("127.0.0.1", port), token, 4, true);
+    }
+
+    private org.springframework.context.ConfigurableApplicationContext replicated(String database, Path root,
+                                                                                       String seeds, String secret,
+                                                                                       boolean maintenance) {
+        String url = "jdbc:postgresql://" + DATABASE.getHost() + ":" + DATABASE.getMappedPort(5432) + "/" + database;
+        return new SpringApplicationBuilder(NexusServer.class).profiles("server")
+                .run("--server.port=0", "--spring.datasource.url=" + url,
+                        "--spring.datasource.username=" + DATABASE.getUsername(),
+                        "--spring.datasource.password=" + DATABASE.getPassword(),
+                        "--spring.data.redis.host=" + redisHost(), "--spring.data.redis.port=" + REDIS.getMappedPort(6379),
+                        "--spring.data.redis.connect-timeout=2s", "--spring.data.redis.timeout=750ms",
+                        "--nexus.storage-root=" + root.resolve("coordinator"), "--nexus.jwt-key-base64=" + SIGNING_KEY,
+                        "--nexus.cluster.enabled=true", "--nexus.cluster.nodes=" + seeds, "--nexus.cluster.secret=" + secret,
+                        "--nexus.cluster.timeout-millis=1500", "--nexus.cluster.connect-millis=500",
+                        "--nexus.cluster.repair-enabled=false", "--nexus.cluster.repair-lease-seconds=120",
+                        "--nexus.cluster.gc-grace-seconds=0", "--nexus.cluster.maintenance=" + maintenance);
     }
 
     private org.springframework.context.ConfigurableApplicationContext restart() {

@@ -10,7 +10,7 @@ FROM eclipse-temurin:21-jre-jammy
 RUN groupadd --gid 10001 nexusdb && useradd --uid 10001 --gid 10001 --no-create-home nexusdb \
     && install -d -o nexusdb -g nexusdb /var/lib/nexusdb
 WORKDIR /app
-COPY --from=build /workspace/target/nexusdb-0.5.0-SNAPSHOT.jar nexusdb.jar
+COPY --from=build /workspace/target/nexusdb-0.6.0-SNAPSHOT.jar nexusdb.jar
 ENV NEXUS_STORAGE_ROOT=/var/lib/nexusdb
 USER 10001:10001
 EXPOSE 8080

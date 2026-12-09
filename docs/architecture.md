@@ -84,3 +84,7 @@ flowchart LR
 A new chunk uses the current ring. A committed chunk uses its PostgreSQL placement. During a move, the coordinator copies and verifies the target before atomically switching the catalog pointer, and it retains the source file. Downloads and distributed rollbacks verify authoritative content. The versions and manifests remain in PostgreSQL and the public version API is unchanged.
 
 See the [placement ADR](adr/0005-distributed-chunk-placement.md) for complexity and failure windows.
+
+## M6 replicas and recovery
+
+The placement catalog stores one M5 anchor and any verified replicas for a chunk. The coordinator submits candidate writes in parallel and collects W acknowledgements before the PostgreSQL version transaction. Reads verify whole chunks and can continue using another cataloged replica. Repair discovers live under-replicated chunks and uses expiring PostgreSQL leases to publish a verified copy. Maintenance collection revalidates roots and redundancy before deletion. See the [replication ADR](adr/0006-verified-replication-and-maintenance-sweep.md) and the [recovery runbook](recovery.md).

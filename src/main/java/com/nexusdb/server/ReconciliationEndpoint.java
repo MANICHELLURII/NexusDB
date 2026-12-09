@@ -37,19 +37,21 @@ class ReconciliationEndpoint {
     private final RuntimeLimits limits;
     private final MeterRegistry meters;
     private final org.springframework.beans.factory.ObjectProvider<ClusterOperations> remote;
+    private final org.springframework.beans.factory.ObjectProvider<RepairRepository> repairs;
     private final Semaphore active = new Semaphore(1);
 
     ReconciliationEndpoint(ReconciliationCatalog catalog, ServerSettings settings, RuntimeLimits limits,
-                           MeterRegistry meters, org.springframework.beans.factory.ObjectProvider<ClusterOperations> remote) {
+                           MeterRegistry meters, org.springframework.beans.factory.ObjectProvider<ClusterOperations> remote, org.springframework.beans.factory.ObjectProvider<RepairRepository> repairs) {
         this.catalog = catalog;
         this.root = settings.storageRoot().toAbsolutePath();
         this.limits = limits;
         this.meters = meters;
         this.remote = remote;
+        this.repairs = repairs;
     }
 
     enum Kind { ORPHAN_CHUNK, MISSING_CHUNK, CORRUPTED_CHUNK, INCONSISTENT_MANIFEST, STAGING_FILE,
-        MISSING_PLACEMENT, UNAVAILABLE_NODE, INCOMPLETE_MIGRATION, RETAINED_COPY }
+        MISSING_PLACEMENT, UNAVAILABLE_NODE, INCOMPLETE_MIGRATION, RETAINED_COPY, MISSING_REPLICA, CORRUPT_REPLICA, FAILED_REPAIR, INCOMPLETE_REPAIR }
     enum State { CONFIRMED, CANDIDATE, POTENTIALLY_TRANSIENT }
     record Finding(Kind kind, State state, String item) {}
     record Report(Instant started, Instant completed, long referencedChunks, Map<String, Long> counts,
@@ -118,10 +120,12 @@ class ReconciliationEndpoint {
                         report.add(Kind.STAGING_FILE, Instant.ofEpochMilli(entry.stagingUpdatedMillis()).isBefore(cutoff)
                                 ? State.CANDIDATE : State.POTENTIALLY_TRANSIENT, node.id() + "/" + entry.name());
                     } else {
-                        var location = cluster.catalog.locate(entry.name());
-                        if (location.isEmpty() || (!catalog.nowReferenced(entry.name()) && location.get().node().id().equals(node.id()))) {
+                        boolean referenced = catalog.nowReferenced(entry.name());
+                        boolean recorded = cluster.catalog.replicas(entry.name()).stream()
+                                .anyMatch(replica -> replica.node().id().equals(node.id()));
+                        if (!referenced) {
                             report.add(Kind.ORPHAN_CHUNK, State.CANDIDATE, node.id() + "/" + entry.name());
-                        } else if (!location.get().node().id().equals(node.id())) {
+                        } else if (!recorded) {
                             report.add(Kind.RETAINED_COPY, State.CANDIDATE, node.id() + "/" + entry.name());
                         }
                     }
@@ -132,27 +136,32 @@ class ReconciliationEndpoint {
             }
         }
         for (ChunkRef ref : snapshot.referenced()) {
-            var current = cluster.catalog.locate(ref.hash());
-            if (current.isEmpty()) {
+            var locations = cluster.catalog.replicas(ref.hash());
+            if (locations.isEmpty()) {
                 report.add(Kind.MISSING_PLACEMENT, State.CONFIRMED, ref.hash());
-                continue;
             }
-            var placement = current.orElseThrow();
-            if (unreachable.contains(placement.node().id())) {
-                continue;
-            }
-            try {
-                if (!cluster.client.presentAndVerified(placement.node(), ref)) {
-                    var latest = cluster.catalog.locate(ref.hash());
-                    report.add(Kind.MISSING_CHUNK, latest.equals(current)
-                            ? State.CONFIRMED : State.POTENTIALLY_TRANSIENT, ref.hash());
+            for (var replica : locations) {
+                if (unreachable.contains(replica.node().id())) {
+                    continue;
                 }
-            } catch (com.nexusdb.exception.IntegrityException e) {
-                report.add(Kind.CORRUPTED_CHUNK, cluster.catalog.locate(ref.hash()).equals(current)
-                        ? State.CONFIRMED : State.POTENTIALLY_TRANSIENT, ref.hash());
-            } catch (com.nexusdb.exception.StorageUnavailableException e) {
-                unreachable.add(placement.node().id());
-                report.add(Kind.UNAVAILABLE_NODE, State.POTENTIALLY_TRANSIENT, placement.node().id());
+                String identity = replica.node().id() + "/" + ref.hash();
+                try {
+                    if (!cluster.client.presentAndVerified(replica.node(), ref)) {
+                        report.add(Kind.MISSING_REPLICA, State.CONFIRMED, identity);
+                    }
+                } catch (com.nexusdb.exception.IntegrityException e) {
+                    report.add(Kind.CORRUPT_REPLICA, State.CONFIRMED, identity);
+                } catch (com.nexusdb.exception.StorageUnavailableException e) {
+                    unreachable.add(replica.node().id());
+                    report.add(Kind.UNAVAILABLE_NODE, State.POTENTIALLY_TRANSIENT, replica.node().id());
+                }
+            }
+        }
+        for (var job : repairs.getObject().report()) {
+            if (job.state().equals("FAILED")) {
+                report.add(Kind.FAILED_REPAIR, State.CONFIRMED, job.id().toString());
+            } else if (job.state().equals("QUEUED") || job.state().equals("RUNNING")) {
+                report.add(Kind.INCOMPLETE_REPAIR, State.CANDIDATE, job.id().toString());
             }
         }
         var pending = cluster.catalog.pending();

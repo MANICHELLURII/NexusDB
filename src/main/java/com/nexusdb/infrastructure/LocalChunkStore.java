@@ -35,25 +35,43 @@ public final class LocalChunkStore implements ChunkStore {
     }
 
     public ChunkRef putVerified(ChunkRef expected, InputStream source) throws IOException {
-        return publish(expected, path(expected.hash()), temporary -> {
-            var digest = Sha256.digest();
-            int remaining = expected.size();
-            byte[] buffer = new byte[8192];
-            try (var output = Files.newOutputStream(temporary)) {
-                while (remaining > 0) {
-                    int read = source.read(buffer, 0, Math.min(buffer.length, remaining));
-                    if (read == -1) {
-                        throw new IntegrityException("Truncated chunk upload");
-                    }
-                    digest.update(buffer, 0, read);
-                    output.write(buffer, 0, read);
-                    remaining -= read;
+        return publish(expected, path(expected.hash()), temporary -> stage(expected, source, temporary));
+    }
+
+    public void repairVerified(ChunkRef expected, InputStream source) throws IOException {
+        Path destination = path(expected.hash());
+        Files.createDirectories(destination.getParent());
+        AtomicFiles.replaceAtomically(destination, staged -> stage(expected, source, staged));
+    }
+
+    public long delete(String hash) throws IOException {
+        Path destination = path(hash);
+        try {
+            long bytes = Files.readAttributes(destination, java.nio.file.attribute.BasicFileAttributes.class, NOFOLLOW_LINKS).size();
+            return Files.deleteIfExists(destination) ? bytes : 0;
+        } catch (java.nio.file.NoSuchFileException e) {
+            return 0;
+        }
+    }
+
+    private static void stage(ChunkRef expected, InputStream source, Path temporary) throws IOException {
+        var digest = Sha256.digest();
+        int remaining = expected.size();
+        byte[] buffer = new byte[8192];
+        try (var output = Files.newOutputStream(temporary)) {
+            while (remaining > 0) {
+                int read = source.read(buffer, 0, Math.min(buffer.length, remaining));
+                if (read == -1) {
+                    throw new IntegrityException("Truncated chunk upload");
                 }
-                if (source.read() != -1 || !Sha256.finish(digest).equals(expected.hash())) {
-                    throw new IntegrityException("Chunk upload failed length or SHA-256 verification");
-                }
+                digest.update(buffer, 0, read);
+                output.write(buffer, 0, read);
+                remaining -= read;
             }
-        });
+            if (source.read() != -1 || !Sha256.finish(digest).equals(expected.hash())) {
+                throw new IntegrityException("Chunk upload failed length or SHA-256 verification");
+            }
+        }
     }
 
     private ChunkRef publish(ChunkRef ref, Path destination, AtomicFiles.Writer writer) throws IOException {

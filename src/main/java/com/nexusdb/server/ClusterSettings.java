@@ -14,7 +14,16 @@ import org.springframework.validation.annotation.Validated;
 record ClusterSettings(boolean enabled, String nodes, String secret, @Min(1) @Max(4096) int virtualNodes,
                        @Min(1) @Max(5) int attempts, @Min(2) @Max(256) int maxRequests,
                        @Min(100) @Max(60000) int timeoutMillis,
-                       @Min(100) @Max(30000) int connectMillis) {
+                       @Min(100) @Max(30000) int connectMillis, @Min(1) @Max(8) int replicationFactor,
+                       @Min(1) @Max(8) int writeQuorum, @Min(1) @Max(64) int writeWorkers,
+                       boolean repairEnabled, @Min(1) @Max(20) int repairAttempts,
+                       @Min(1) @Max(3600) int repairLeaseSeconds, boolean maintenance,
+                       @Min(0) @Max(604800) int gcGraceSeconds) {
+    ClusterSettings {
+        if (writeQuorum > replicationFactor) {
+            throw new IllegalArgumentException("Write threshold must not exceed replication factor");
+        }
+    }
     List<StorageNode> seeds() {
         if (nodes == null || nodes.isBlank()) {
             return List.of();

@@ -34,6 +34,20 @@ class PlacementRepository implements PlacementCatalog {
     @Transactional
     public void initialize(ClusterSettings settings) {
         lock(true);
+        sql.sql("""
+                UPDATE store_identity SET replication_factor=:rf, write_quorum=:w
+                WHERE singleton AND replication_factor IS NULL
+                """).param("rf", settings.replicationFactor()).param("w", settings.writeQuorum()).update();
+        boolean match = sql.sql("SELECT replication_factor=:rf AND write_quorum=:w FROM store_identity WHERE singleton")
+                .param("rf", settings.replicationFactor()).param("w", settings.writeQuorum()).query(Boolean.class).single();
+        if (!match) {
+            throw new IllegalStateException("Configured RF and W differ from the persisted store policy");
+        }
+        if (settings.maintenance()) {
+            sql.sql("UPDATE store_identity SET maintenance=true WHERE singleton").update();
+        } else {
+            requireOnline();
+        }
         if (latest().isEmpty()) {
             var members = settings.seeds();
             if (members.isEmpty()) {
@@ -62,6 +76,7 @@ class PlacementRepository implements PlacementCatalog {
     @Transactional
     public long change(StorageNode requested, long expected) {
         lock(true);
+        requireOnline();
         Topology current = requireTopology(expected);
         var members = new java.util.TreeMap<>(current.nodes());
         var oldNode = members.get(requested.id());
@@ -76,13 +91,14 @@ class PlacementRepository implements PlacementCatalog {
     public long remove(String id, long expected) {
         StorageNode.requireId(id);
         lock(true);
+        requireOnline();
         Topology current = requireTopology(expected);
         var members = new java.util.TreeMap<>(current.nodes());
         var node = members.get(id);
         if (node == null) {
             throw ApiFailure.missing();
         }
-        if (node.state() == StorageNode.State.ACTIVE || ownsChunks(id)) {
+        if (node.state() == StorageNode.State.ACTIVE || ownsChunks(id) || removalWouldReduceLiveRedundancy(id)) {
             throw new ApiFailure(HttpStatus.CONFLICT, "Drain the node and migrate its chunks before removal");
         }
         members.remove(id);
@@ -128,17 +144,79 @@ class PlacementRepository implements PlacementCatalog {
 
     @Override
     @Transactional
-    public Optional<Placement> record(ChunkRef chunk, StorageNode destination, long generation) {
+    public Optional<Placement> record(ChunkRef chunk, List<StorageNode> verified, long generation) {
         lock(false);
+        requireOnline();
         var live = topology();
-        if (live.generation() != generation || !live.route(chunk.hash()).equals(Optional.of(destination))) {
+        if (live.generation() != generation || verified.isEmpty() || verified.stream().anyMatch(node ->
+                node.state() != StorageNode.State.ACTIVE || !node.equals(live.nodes().get(node.id())))) {
             return Optional.empty();
         }
         sql.sql("INSERT INTO chunks(hash,size) VALUES (:hash,:size) ON CONFLICT (hash) DO NOTHING")
                 .param("hash", chunk.hash()).param("size", chunk.size()).update();
         sql.sql("INSERT INTO chunk_locations(hash,node_id,topology_generation) VALUES (:hash,:node,:gen) ON CONFLICT (hash) DO NOTHING")
-                .param("hash", chunk.hash()).param("node", destination.id()).param("gen", generation).update();
-        return locate(chunk.hash());
+                .param("hash", chunk.hash()).param("node", verified.getFirst().id()).param("gen", generation).update();
+        var placement = locate(chunk.hash()).orElseThrow();
+        if (!placement.chunk().equals(chunk)) {
+            throw new IllegalStateException("Chunk catalog has inconsistent length");
+        }
+        verified.stream().map(StorageNode::id).distinct().sorted().forEach(node -> ready(chunk.hash(), node));
+        return Optional.of(placement);
+    }
+
+    @Override
+    public List<Replica> replicas(String hash) {
+        return sql.sql("""
+                SELECT c.hash,c.size,r.state AS replica_state,r.revision,n.id AS node_id,n.address,n.state
+                FROM chunk_replicas r JOIN chunks c ON c.hash=r.hash JOIN storage_nodes n ON n.id=r.node_id
+                JOIN chunk_locations l ON l.hash=r.hash
+                WHERE r.hash=:hash ORDER BY (l.node_id=n.id) DESC, n.id
+                """).param("hash", hash).query((row, i) -> new Replica(
+                        new ChunkRef(row.getString("hash"), row.getInt("size")), node(row),
+                        ReplicaState.valueOf(row.getString("replica_state")), row.getLong("revision"))).list();
+    }
+
+    @Override
+    public void observe(Replica replica, ReplicaState state) {
+        sql.sql("""
+                UPDATE chunk_replicas SET state=:state, observed_at=now(), revision=revision+1
+                WHERE hash=:hash AND node_id=:node AND revision=:revision
+                """).param("state", state.name()).param("hash", replica.chunk().hash())
+                .param("node", replica.node().id()).param("revision", replica.revision()).update();
+    }
+
+    void ready(String hash, String node) {
+        sql.sql("""
+                INSERT INTO chunk_replicas(hash,node_id) VALUES (:hash,:node)
+                ON CONFLICT (hash,node_id) DO UPDATE SET state='READY', observed_at=now(),
+                                                       revision=chunk_replicas.revision+1
+                """).param("hash", hash).param("node", node).update();
+    }
+
+    boolean inMaintenance() {
+        return sql.sql("SELECT maintenance FROM store_identity WHERE singleton").query(Boolean.class).single();
+    }
+
+    void requireOnline() {
+        if (inMaintenance()) {
+            throw new ApiFailure(HttpStatus.SERVICE_UNAVAILABLE, "Storage maintenance is active");
+        }
+    }
+
+    @Transactional
+    public void endMaintenance() {
+        lock(true);
+        sql.sql("UPDATE store_identity SET maintenance=false WHERE singleton").update();
+    }
+
+    private boolean removalWouldReduceLiveRedundancy(String node) {
+        return sql.sql("""
+                SELECT exists(SELECT 1 FROM chunk_replicas r
+                    WHERE r.node_id=:node AND EXISTS(SELECT 1 FROM manifest_chunks m WHERE m.chunk_hash=r.hash)
+                    AND (SELECT count(*) FROM chunk_replicas o JOIN storage_nodes n ON n.id=o.node_id
+                         WHERE o.hash=r.hash AND o.node_id<>:node AND o.state='READY' AND n.state<>'UNAVAILABLE')
+                        < (SELECT replication_factor FROM store_identity WHERE singleton))
+                """).param("node", node).query(Boolean.class).single();
     }
 
     record Migration(UUID id, String hash, int size, String source, String target, long generation, String state) {}
@@ -148,6 +226,7 @@ class PlacementRepository implements PlacementCatalog {
     @Transactional
     public Plan plan(String after, int limit, long generation) {
         lock(false);
+        requireOnline();
         Topology topology = requireTopology(generation);
         List<Placement> page = sql.sql(LOCATION + " WHERE l.hash > :after ORDER BY l.hash LIMIT :limit")
                 .param("after", after).param("limit", limit).query((row, i) -> location(row)).list();
@@ -182,6 +261,7 @@ class PlacementRepository implements PlacementCatalog {
     @Transactional
     public Migration finish(UUID id, boolean verifiedTarget) {
         lock(false);
+        requireOnline();
         var job = sql.sql(MIGRATION + " WHERE m.id=:id FOR UPDATE OF m").param("id", id)
                 .query((row, i) -> migration(row)).optional().orElseThrow(ApiFailure::missing);
         if (!job.state().equals("PENDING")) {
@@ -207,6 +287,9 @@ class PlacementRepository implements PlacementCatalog {
                     .param("hash", job.hash()).param("source", job.source()).update();
             state = written == 1 || locate(job.hash()).map(Placement::node).map(StorageNode::id)
                     .filter(job.target()::equals).isPresent() ? "DONE" : "SUPERSEDED";
+        }
+        if (state.equals("DONE")) {
+            ready(job.hash(), job.target());
         }
         sql.sql("UPDATE chunk_migrations SET state=:state, completed_at=now() WHERE id=:id")
                 .param("id", id).param("state", state).update();
@@ -240,7 +323,7 @@ class PlacementRepository implements PlacementCatalog {
                 .query((row, i) -> new Generation(row.getLong(1), row.getInt(2))).optional();
     }
 
-    private void lock(boolean exclusive) {
+    void lock(boolean exclusive) {
         sql.sql("SELECT id FROM store_identity WHERE singleton FOR " + (exclusive ? "UPDATE" : "SHARE"))
                 .query(UUID.class).single();
     }
