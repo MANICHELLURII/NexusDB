@@ -1,0 +1,40 @@
+rule_files: [alerts.yml]
+evaluation_interval: 5s
+tests:
+  - name: unavailable node fires and resolves
+    interval: 5s
+    input_series:
+      - series: 'up{job="storage-nodes",instance="storage-a:8090"}'
+        values: '1 0 0 0 0 0 1 1'
+      - series: 'up{job="storage-nodes",instance="storage-b:8090"}'
+        values: '1+0x8'
+    alert_rule_test:
+      - eval_time: 10s
+        alertname: StorageNodeUnavailable
+        exp_alerts: []
+      - eval_time: 25s
+        alertname: StorageNodeUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: storage-nodes
+              instance: storage-a:8090
+            exp_annotations:
+              description: Check the failed node and volume. Verify surviving copies and repair progress.
+      - eval_time: 35s
+        alertname: StorageNodeUnavailable
+        exp_alerts: []
+  - name: first failed deletion fires before a prior counter sample exists
+    interval: 5s
+    input_series:
+      - series: 'nexus_storage_gc_deletions_total{outcome="FAILED"}'
+        values: '_ _ 1 1'
+    alert_rule_test:
+      - eval_time: 10s
+        alertname: MaintenanceDeletionFailed
+        exp_alerts:
+          - exp_labels:
+              outcome: FAILED
+              severity: warning
+            exp_annotations:
+              description: Review the deletion audit and keep the deployment fenced until it is safe to continue.

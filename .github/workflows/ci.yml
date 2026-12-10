@@ -1,10 +1,11 @@
 name: CI
-on: [push, pull_request]
+on: [push, pull_request, workflow_call]
 permissions:
   contents: read
 jobs:
   verify:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -15,9 +16,69 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Windows local regression tests
+      - name: Formatting and conflict marker checks
+        run: python ops/check_source.py
+      - name: Windows unit and filesystem regression
         if: runner.os == 'Windows'
         run: .\mvnw.cmd --batch-mode '-Dtest=*,!ServerIntegrationTest' clean verify
-      - name: Full regression and PostgreSQL integration tests
+      - name: Full Linux suite including PostgreSQL, Redis and storage nodes
         if: runner.os == 'Linux'
         run: sh mvnw --batch-mode clean verify
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports-${{ runner.os }}
+          path: |
+            target/surefire-reports
+            target/site/jacoco
+          if-no-files-found: error
+  analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: SpotBugs high-priority findings
+        run: sh mvnw --batch-mode -DskipTests -Dspotbugs.threshold=High compile com.github.spotbugs:spotbugs-maven-plugin:4.9.3.0:check
+      - name: Build image
+        run: docker build --tag nexusdb:ci .
+      - name: Validate Prometheus and Alertmanager files
+        run: |
+          docker run --rm -v "$PWD/ops/prometheus:/etc/prometheus:ro" --entrypoint /bin/promtool prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 check config /etc/prometheus/prometheus.yml
+          docker run --rm -v "$PWD/ops/prometheus:/etc/prometheus:ro" -w /etc/prometheus --entrypoint /bin/promtool prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 test rules alerts-test.yml
+          docker run --rm -v "$PWD/ops/alertmanager:/etc/alertmanager:ro" --entrypoint /bin/amtool prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36 check-config /etc/alertmanager/config.yml
+      - name: Generate SBOMs and scan the dependency tree and image
+        run: |
+          mkdir -p target/security
+          docker pull aquasec/trivy:0.67.2
+          docker save nexusdb:ci -o target/nexusdb-scan.tar
+          scan() {
+            docker run --rm -v "$PWD:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:0.67.2 "$@"
+          }
+          scan fs --format cyclonedx --skip-dirs /work/target /work > target/security/source.cdx.json
+          scan image --format cyclonedx --input /work/target/nexusdb-scan.tar > target/security/image.cdx.json
+          source_status=0
+          image_status=0
+          scan fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs /work/target /work || source_status=$?
+          scan image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --input /work/target/nexusdb-scan.tar || image_status=$?
+          NEXUS_DB_PASSWORD=config-only NEXUS_NODE_SECRET=config-only NEXUS_JWT_KEY_BASE64=config-only \
+            NEXUS_GRAFANA_ADMIN_PASSWORD=config-only NEXUS_IMAGE=nexusdb:ci \
+            docker compose -f compose.yaml -f compose.observability.yaml config --images | sort -u > target/security/compose-images.txt
+          support_status=0
+          index=0
+          while IFS= read -r image; do
+            [[ "$image" == nexusdb:ci ]] && continue
+            index=$((index + 1))
+            scan image --image-src remote --scanners vuln --severity HIGH,CRITICAL --format json \
+              --exit-code 1 "$image" > "target/security/supporting-$index.json" || support_status=$?
+          done < target/security/compose-images.txt
+          test "$index" -gt 0 && test "$source_status" -eq 0 && test "$image_status" -eq 0 && test "$support_status" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-report
+          path: target/security
+          if-no-files-found: error

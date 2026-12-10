@@ -4,6 +4,8 @@ import com.nexusdb.core.manifest.ChunkRef;
 import com.nexusdb.exception.IntegrityException;
 import com.nexusdb.infrastructure.LocalChunkStore;
 import com.nexusdb.infrastructure.StoreAuthority;
+import com.nexusdb.infrastructure.VolumeLease;
+import com.nexusdb.operations.RequestTracing;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -29,6 +31,8 @@ public final class StorageNodeServer implements AutoCloseable {
     private final LocalChunkStore store;
     private final HttpServer http;
     private final ThreadPoolExecutor workers;
+    private final VolumeLease lease;
+    private boolean closed;
 
     public StorageNodeServer(String id, Path root, InetSocketAddress listen, String secret, int concurrency)
             throws IOException {
@@ -47,7 +51,13 @@ public final class StorageNodeServer implements AutoCloseable {
         StoreAuthority.node(root, id);
         this.chunks = root.resolve("chunks");
         this.store = new LocalChunkStore(root);
-        http = HttpServer.create(listen, 64);
+        lease = new VolumeLease(root, ".node-lock");
+        try {
+            http = HttpServer.create(listen, 64);
+        } catch (IOException | RuntimeException e) {
+            lease.close();
+            throw e;
+        }
         workers = new ThreadPoolExecutor(concurrency, concurrency, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(concurrency * 4), new ThreadPoolExecutor.AbortPolicy());
         http.setExecutor(workers);
@@ -64,6 +74,9 @@ public final class StorageNodeServer implements AutoCloseable {
         System.setProperty("sun.net.httpserver.maxReqHeaderSize", "16384");
         System.setProperty("sun.net.httpserver.nodelay", "true");
         var env = System.getenv();
+        if (env.containsKey("NEXUS_OTLP_TRACES_ENDPOINT")) {
+            RequestTracing.dropped();
+        }
         var node = new StorageNodeServer(env.get("NEXUS_NODE_ID"), Path.of(env.getOrDefault("NEXUS_NODE_ROOT", "node-storage")),
                 new InetSocketAddress(env.getOrDefault("NEXUS_NODE_BIND", "127.0.0.1"),
                         Integer.parseInt(env.getOrDefault("NEXUS_NODE_PORT", "8090"))),
@@ -91,6 +104,11 @@ public final class StorageNodeServer implements AutoCloseable {
                 status(exchange, 200);
                 return;
             }
+            if (path.equals("/metrics") && method.equals("GET")
+                    && Boolean.parseBoolean(System.getenv("NEXUS_NODE_METRICS_ENABLED"))) {
+                metrics(exchange);
+                return;
+            }
             String header = exchange.getRequestHeaders().getFirst("Authorization");
             if (header == null || !MessageDigest.isEqual(authorization, header.getBytes(StandardCharsets.US_ASCII))) {
                 status(exchange, 401);
@@ -102,10 +120,22 @@ public final class StorageNodeServer implements AutoCloseable {
                 status(exchange, 400);
                 return;
             }
+            if (path.equals("/internal/health") && method.equals("GET")) {
+                status(exchange, 200);
+                return;
+            }
+            String operation = path.startsWith(CHUNKS + "/") ? "chunk"
+                    : path.equals(CHUNKS) ? "inventory" : "node";
+            try (var trace = RequestTracing.node(operation, exchange.getRequestHeaders().getFirst("traceparent"))) {
+                dispatch(exchange, path, method);
+                trace.status(exchange.getResponseCode());
+            }
+        }
+    }
+
+    private void dispatch(HttpExchange exchange, String path, String method) throws IOException {
             try {
-                if (path.equals("/internal/health") && method.equals("GET")) {
-                    status(exchange, 200);
-                } else if (path.equals(CHUNKS) && method.equals("GET")) {
+                if (path.equals(CHUNKS) && method.equals("GET")) {
                     inventory(exchange);
                 } else if (path.startsWith("/internal/staging/") && method.equals("DELETE")) {
                     deleteStage(exchange, path.substring("/internal/staging/".length()));
@@ -123,7 +153,19 @@ public final class StorageNodeServer implements AutoCloseable {
             } catch (IOException e) {
                 respondIfOpen(exchange, 503);
             }
-        }
+    }
+
+    private void metrics(HttpExchange exchange) throws IOException {
+        var disk = Files.getFileStore(chunks.getParent());
+        var text = "nexus_node_capacity_bytes " + disk.getTotalSpace() + "\n"
+                + "nexus_node_available_bytes " + disk.getUsableSpace() + "\n"
+                + "nexus_node_active_workers " + workers.getActiveCount() + "\n"
+                + "nexus_node_queue_depth " + workers.getQueue().size() + "\n"
+                + "nexus_trace_dropped_total " + RequestTracing.dropped() + "\n";
+        byte[] body = text.getBytes(StandardCharsets.US_ASCII);
+        exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4");
+        exchange.sendResponseHeaders(200, body.length);
+        exchange.getResponseBody().write(body);
     }
 
     private void handleChunk(HttpExchange exchange, String method, String hash) throws IOException {
@@ -248,8 +290,21 @@ public final class StorageNodeServer implements AutoCloseable {
     }
 
     @Override
-    public void close() {
-        http.stop(0);
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        http.stop(1);
         workers.shutdownNow();
+        try {
+            if (workers.awaitTermination(5, TimeUnit.SECONDS)) {
+                lease.close();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException e) {
+            org.slf4j.LoggerFactory.getLogger(StorageNodeServer.class).warn("node_volume_lease_close_failed");
+        }
     }
 }

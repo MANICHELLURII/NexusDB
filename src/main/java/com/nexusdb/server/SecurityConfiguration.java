@@ -1,6 +1,6 @@
 package com.nexusdb.server;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import java.time.Duration;
 import java.util.List;
@@ -10,6 +10,9 @@ import java.util.Set;
 import java.util.UUID;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.context.annotation.Bean;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -37,6 +40,7 @@ import org.springframework.security.oauth2.server.resource.web.authentication.Be
 @Configuration
 class SecurityConfiguration {
     static final String ISSUER = "nexusdb";
+    static final String AUDIENCE = "nexusdb-api";
 
     @Bean
     SecretKeySpec jwtKey(ServerSettings settings) {
@@ -57,17 +61,25 @@ class SecurityConfiguration {
     }
 
     @Bean
-    JwtDecoder jwtDecoder(SecretKeySpec jwtKey, MeterRegistry meters) {
+    JwtDecoder jwtDecoder(SecretKeySpec jwtKey, MeterRegistry meters, JdbcClient jdbc) {
         var decoder = NimbusJwtDecoder.withSecretKey(jwtKey).macAlgorithm(MacAlgorithm.HS256).build();
         decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(new JwtTimestampValidator(Duration.ZERO),
                 new JwtIssuerValidator(ISSUER), jwt -> {
                     try {
-                        if (jwt.getExpiresAt() != null && jwt.getSubject() != null
+                        if (jwt.getExpiresAt() != null && jwt.getIssuedAt() != null
+                                && jwt.getExpiresAt().isAfter(jwt.getIssuedAt())
+                                && !jwt.getIssuedAt().isAfter(java.time.Instant.now().plusSeconds(5))
+                                && jwt.getAudience() != null && jwt.getAudience().equals(List.of(AUDIENCE))
+                                && jwt.getSubject() != null
                                 && UUID.fromString(jwt.getSubject()).toString().equals(jwt.getSubject())
                                 && Set.of("USER", "ADMIN").contains(java.util.Objects.toString(jwt.getClaimAsString("role"), ""))) {
-                            return OAuth2TokenValidatorResult.success();
+                            if (!"ADMIN".equals(jwt.getClaimAsString("role"))
+                                    || jdbc.sql("SELECT EXISTS (SELECT 1 FROM accounts WHERE id=:id AND role='ADMIN')")
+                                    .param("id", UUID.fromString(jwt.getSubject())).query(Boolean.class).single()) {
+                                return OAuth2TokenValidatorResult.success();
+                            }
                         }
-                    } catch (IllegalArgumentException ignored) {
+                    } catch (IllegalArgumentException | org.springframework.dao.DataAccessException ignored) {
                         // A noncanonical subject cannot be used as an account ID.
                     }
                     return OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token"));
@@ -82,7 +94,9 @@ class SecurityConfiguration {
     }
 
     @Bean
-    SecurityFilterChain security(HttpSecurity http, ObjectMapper json, RequestLimits limits) throws Exception {
+    SecurityFilterChain security(HttpSecurity http, ObjectMapper json, RequestLimits limits,
+                                 @Value("${management.server.port:-1}") int managementPort,
+                                 @Value("${server.port:8080}") int serverPort) throws Exception {
         var denied = new org.springframework.security.oauth2.server.resource.web.BearerTokenAuthenticationEntryPoint();
         org.springframework.security.web.AuthenticationEntryPoint unauthorized = (request, response, failure) -> {
             denied.commence(request, response, failure);
@@ -99,8 +113,11 @@ class SecurityConfiguration {
                 .sessionManagement(sessions -> sessions.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/actuator/health/**", "/swagger-ui.html", "/swagger-ui/**",
+                        .requestMatchers(HttpMethod.GET, "/actuator/health/**", "/readyz", "/livez", "/swagger-ui.html", "/swagger-ui/**",
                                 "/v3/api-docs", "/v3/api-docs/**", "/v3/api-docs.yaml").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/actuator/prometheus")
+                        .access((auth, context) -> new AuthorizationDecision(
+                                managementPort > 0 && managementPort != serverPort && managementPort == context.getRequest().getLocalPort()))
                         .requestMatchers("/actuator/metrics", "/actuator/metrics/**", "/actuator/reconciliation", "/internal/admin/storage/**")
                         .hasRole("ADMIN")
                         .anyRequest().authenticated())

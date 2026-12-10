@@ -1,0 +1,538 @@
+{
+  "uid": "nexusdb-operations",
+  "title": "NexusDB operations",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Request rate",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_server_requests_seconds_count{uri=~\"/api/v1/.*\"}[2m]))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "HTTP p95 (seconds)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by(le) (rate(http_server_requests_seconds_bucket{uri=~\"/api/v1/.*\"}[2m])))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "HTTP errors per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 0,
+        "y": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_server_requests_seconds_count{status=~\"5..\"}[2m]))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Transfer bytes per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 12,
+        "y": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(direction) (rate(nexus_transfer_payload_bytes_total[2m]))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "JVM",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 0,
+        "y": 14
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(jvm_memory_used_bytes)",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "jvm_threads_live_threads",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "process_cpu_usage",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "rate(jvm_gc_pause_seconds_sum[2m])",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Database and Redis",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 12,
+        "y": 14
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "hikaricp_connections_active",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "hikaricp_connections_max",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "nexus_store_postgres_up",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "nexus_store_redis_up",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Cache hits and misses per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 0,
+        "y": 21
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(tier) (rate(nexus_cache_hit_total[2m]))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(tier) (rate(nexus_cache_miss_total[2m]))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(tier) (rate(nexus_cache_error_total[2m]))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Node health and free fraction",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 12,
+        "y": 21
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"storage-nodes\"}",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nexus_node_available_bytes / nexus_node_capacity_bytes",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Replica and repair state",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 0,
+        "y": 28
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nexus_store_replicas_ready",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nexus_store_replicas_unhealthy",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "nexus_store_chunks_under_replicated",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "nexus_store_repairs_backlog",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "E",
+          "expr": "nexus_store_repairs_failed",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Repair p95 (seconds)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 12,
+        "y": 28
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by(le) (rate(nexus_storage_repair_duration_seconds_bucket[5m])))",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Migrations",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 0,
+        "y": 35
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nexus_store_migrations_pending",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nexus_store_migrations_done",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Dedup and replica catalog bytes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 12,
+        "y": 35
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nexus_store_dedup_saved_bytes",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nexus_store_replication_extra_bytes",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "nexus_store_replica_catalog_bytes",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Garbage collection",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 0,
+        "y": 42
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nexus_storage_gc_reclaimed_bytes_total",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nexus_storage_gc_deletions_total",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Trace drops",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nexus-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 7,
+        "x": 12,
+        "y": 42
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nexus_trace_dropped",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nexus_trace_dropped_total",
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          }
+        }
+      ]
+    }
+  ]
+}

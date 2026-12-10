@@ -1,4 +1,19 @@
+x-nexus-container: &nexus-container
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  init: true
+  stop_grace_period: 40s
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  tmpfs:
+    - /tmp:size=192m,mode=1777
+
 x-storage-node: &storage-node
+  <<: *nexus-container
   pull_policy: never
   image: ${NEXUS_IMAGE:-nexusdb:local}
   entrypoint: ["java", "-jar", "nexusdb.jar", "storage-node"]
@@ -9,6 +24,7 @@ x-storage-node: &storage-node
     NEXUS_NODE_BIND: 0.0.0.0
     NEXUS_NODE_ROOT: /var/lib/nexusdb
     NEXUS_NODE_SECRET: ${NEXUS_NODE_SECRET:?Set NEXUS_NODE_SECRET}
+    NEXUS_NODE_METRICS_ENABLED: "false"
     NEXUS_NODE_WORKERS: ${NEXUS_NODE_WORKERS:-8}
     NEXUS_NODE_MAINTENANCE: ${NEXUS_STORAGE_MAINTENANCE:-false}
     JAVA_TOOL_OPTIONS: ${NEXUS_NODE_JAVA_OPTIONS:--Xmx128m}
@@ -26,7 +42,9 @@ x-storage-node: &storage-node
     retries: 20
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
+    networks: [data-net]
+    security_opt: [no-new-privileges:true]
     command: ["postgres", "-c", "shared_preload_libraries=${NEXUS_PG_PRELOAD:-}"]
     mem_limit: ${NEXUS_DB_MEMORY:-768m}
     cpus: ${NEXUS_DB_CPUS:-4}
@@ -43,7 +61,12 @@ services:
       retries: 20
 
   redis:
-    image: redis:7.4-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    networks: [data-net]
+    user: "999:999"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "${NEXUS_REDIS_MAXMEMORY:-48mb}", "--maxmemory-policy", "noeviction"]
     mem_limit: ${NEXUS_REDIS_MEMORY:-128m}
     cpus: ${NEXUS_REDIS_CPUS:-2}
@@ -83,9 +106,10 @@ services:
     volumes: [node-d:/var/lib/nexusdb]
 
   nexusdb:
+    <<: *nexus-container
     image: ${NEXUS_IMAGE:-nexusdb:local}
     build: .
-    networks: [default, storage-net]
+    networks: [default, storage-net, data-net]
     mem_limit: ${NEXUS_APP_MEMORY:-1152m}
     cpus: ${NEXUS_APP_CPUS:-12}
     depends_on:
@@ -141,6 +165,12 @@ services:
       NEXUS_OUTAGE_PER_SECOND: ${NEXUS_OUTAGE_PER_SECOND:-200}
       NEXUS_SCAN_GRACE_SECONDS: ${NEXUS_SCAN_GRACE_SECONDS:-300}
       JAVA_TOOL_OPTIONS: "${NEXUS_JAVA_OPTIONS:--Xmx768m} -Dsun.net.inetaddr.ttl=2 -Dsun.net.inetaddr.negative.ttl=1"
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; grep -q '^HTTP/1[.][01] 200' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
     ports:
       - "127.0.0.1:${NEXUS_HTTP_PORT:-8080}:8080"
     volumes:
@@ -155,5 +185,7 @@ volumes:
   node-d:
 
 networks:
+  data-net:
+    internal: true
   storage-net:
     internal: true

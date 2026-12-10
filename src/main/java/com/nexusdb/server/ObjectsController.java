@@ -42,14 +42,19 @@ class ObjectsController {
     private final ServerSettings settings;
     private final TransferLimits transfers;
     private final ObjectProvider<RemoteChunkStore> remote;
+    private final io.micrometer.core.instrument.Counter uploadBytes;
+    private final io.micrometer.core.instrument.Counter downloadBytes;
 
     ObjectsController(ServerMetadata metadata, LocalObjectEngine payload, ServerSettings settings,
-                      TransferLimits transfers, ObjectProvider<RemoteChunkStore> remote) {
+                      TransferLimits transfers, ObjectProvider<RemoteChunkStore> remote,
+                      io.micrometer.core.instrument.MeterRegistry meters) {
         this.metadata = metadata;
         this.payload = payload;
         this.settings = settings;
         this.transfers = transfers;
         this.remote = remote;
+        uploadBytes = meters.counter("nexus.transfer.payload.bytes", "direction", "upload");
+        downloadBytes = meters.counter("nexus.transfer.payload.bytes", "direction", "download");
     }
 
     record CreateObject(@NotNull @Pattern(regexp = "[a-z0-9][a-z0-9_-]{0,63}") String name) {}
@@ -96,7 +101,9 @@ class ObjectsController {
              var input = new UploadLimit(request.getInputStream(), settings.maxUploadBytes())) {
             manifest = payload.prepare(input, filename);
         }
-        return versionCreated(id, metadata.publish(actor, id, expected, manifest, message));
+        var published = metadata.publish(actor, id, expected, manifest, message);
+        uploadBytes.increment(manifest.size());
+        return versionCreated(id, published);
     }
 
     @GetMapping("/{id}/versions")
@@ -130,7 +137,7 @@ class ObjectsController {
             response.setHeader(HttpHeaders.ETAG, tag(versionId));
             response.setHeader(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
                     .filename(manifest.filename(), StandardCharsets.UTF_8).build().toString());
-            Files.copy(temporary, response.getOutputStream());
+            downloadBytes.increment(Files.copy(temporary, response.getOutputStream()));
         } finally {
             Files.deleteIfExists(temporary);
         }

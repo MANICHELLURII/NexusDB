@@ -1,6 +1,6 @@
 package com.nexusdb.server;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -51,7 +51,7 @@ class RuntimeControlsTest {
         ValueOperations<String, String> operations = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(operations);
         var registry = new SimpleMeterRegistry();
-        var cache = new MetadataCache(redis, new ObjectMapper().findAndRegisterModules(),
+        var cache = new MetadataCache(redis, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(),
                 limits, registry, new StoreNamespace("test:"));
         UUID owner = UUID.randomUUID();
         UUID object = UUID.randomUUID();

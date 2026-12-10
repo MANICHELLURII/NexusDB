@@ -222,13 +222,14 @@ public final class NodeClient implements AutoCloseable {
             throw interrupted(e);
         }
         boolean handedOff = false;
-        try {
+        try (var trace = com.nexusdb.operations.RequestTracing.client("storage." + method)) {
             var request = HttpRequest.newBuilder(node.address().resolve(path)).timeout(Duration.ofNanos(remaining(deadline)))
-                    .header("Authorization", authorization).method(method, body);
+                    .header("Authorization", authorization).header("traceparent", trace.header()).method(method, body);
             if (repair) {
                 request.header("X-Nexus-Repair", "true");
             }
             var response = http.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
+            trace.status(response.statusCode());
             if (!node.id().equals(response.headers().firstValue(StorageNodeServer.ID_HEADER).orElse(""))) {
                 response.body().close();
                 throw new StorageUnavailableException("Storage node identity or credentials could not be verified");

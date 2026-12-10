@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+rule_files:
+  - /etc/prometheus/alerts.yml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+scrape_configs:
+  - job_name: nexusdb
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: [nexusdb:8081]
+  - job_name: storage-nodes
+    static_configs:
+      - targets: [storage-a:8090, storage-b:8090, storage-c:8090]

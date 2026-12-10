@@ -1,5 +1,6 @@
 package com.nexusdb.server;
 
+import com.nexusdb.infrastructure.VolumeLease;
 import com.nexusdb.distributed.NodeClient;
 import com.nexusdb.distributed.RemoteChunkStore;
 import java.time.Duration;
@@ -19,13 +20,13 @@ class ClusterConfiguration {
     }
 
     @Bean(destroyMethod = "close")
-    CoordinatorVolumeLease coordinatorVolumeLease(ServerSettings settings, StoreNamespace namespace) throws java.io.IOException {
-        return new CoordinatorVolumeLease(settings.storageRoot().toAbsolutePath());
+    VolumeLease coordinatorVolumeLease(ServerSettings settings, StoreNamespace namespace) throws java.io.IOException {
+        return new VolumeLease(settings.storageRoot().toAbsolutePath(), ".coordinator-lock");
     }
 
     @Bean(destroyMethod = "close")
     RemoteChunkStore remoteChunkStore(PlacementRepository catalog, NodeClient client, ClusterSettings settings,
-                                     CoordinatorVolumeLease lease) {
+                                     VolumeLease lease) {
         catalog.initialize(settings);
         return new RemoteChunkStore(catalog, client, settings.replicationFactor(), settings.writeQuorum(), settings.writeWorkers());
     }

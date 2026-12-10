@@ -66,14 +66,14 @@ public final class RemoteChunkStore implements ChunkStore, AutoCloseable {
         var tasks = new ArrayList<Future<StorageNode>>();
         try {
             for (StorageNode node : desired) {
-                tasks.add(writes.submit(() -> {
+                tasks.add(writes.submit(com.nexusdb.operations.RequestTracing.propagate(() -> {
                     try {
                         client.put(node, ref, data);
                         return node;
                     } catch (IOException e) {
                         return null;
                     }
-                }));
+                })));
             }
             var verified = new ArrayList<StorageNode>();
             for (var task : tasks) {

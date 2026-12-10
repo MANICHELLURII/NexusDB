@@ -1,0 +1,90 @@
+groups:
+  - name: nexusdb
+    rules:
+      - alert: CoordinatorUnavailable
+        expr: up{job="nexusdb"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          description: "Check coordinator liveness, readiness, and its PostgreSQL connection."
+      - alert: StorageNodeUnavailable
+        expr: up{job="storage-nodes"} == 0
+        for: 20s
+        labels:
+          severity: warning
+        annotations:
+          description: "Check the failed node and volume. Verify surviving copies and repair progress."
+      - alert: UnderReplicatedContent
+        expr: nexus_store_chunks_under_replicated > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          description: "Check node health and repair queue before taking any additional node offline."
+      - alert: RepairBacklog
+        expr: nexus_store_repairs_backlog > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          description: "Check replica worker capacity and stalled dependents."
+      - alert: RepairFailed
+        expr: nexus_store_repairs_failed > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          description: "Review failed repair jobs and retry after resolving the cause."
+      - alert: HighRequestLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{uri=~"/api/v1/.*"}[5m]))) > 1 and sum(rate(http_server_requests_seconds_count{uri=~"/api/v1/.*"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          description: "Inspect saturated workers, Hikari pool, traces, and storage timeouts."
+      - alert: HighRequestErrorRate
+        expr: sum(rate(http_server_requests_seconds_count{status=~"5..",uri=~"/api/v1/.*"}[5m])) / sum(rate(http_server_requests_seconds_count{uri=~"/api/v1/.*"}[5m])) > 0.05 and sum(rate(http_server_requests_seconds_count{uri=~"/api/v1/.*"}[5m])) > 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          description: "Inspect traces and upstream availability before changing limits."
+      - alert: StorageCapacityLow
+        expr: nexus_node_available_bytes / nexus_node_capacity_bytes < 0.10
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          description: "Investigate free space and provision capacity before the file system fills."
+      - alert: PostgresUnavailable
+        expr: nexus_store_postgres_up == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          description: "Check PostgreSQL connectivity and data volume. Keep public writers closed during recovery."
+      - alert: RedisUnavailable
+        expr: nexus_store_redis_up == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          description: "Check Redis connectivity and memory. Confirm authentication fails closed."
+      - alert: MigrationFailed
+        expr: increase(nexus_storage_migrations_total{outcome="failed"}[15m]) > 0
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          description: "Inspect pending jobs and retry the affected migration after resolving the cause."
+      - alert: MaintenanceDeletionFailed
+        expr: |
+          increase(nexus_storage_gc_deletions_total{outcome="FAILED"}[15m]) > 0
+          or (nexus_storage_gc_deletions_total{outcome="FAILED"} > 0
+              unless nexus_storage_gc_deletions_total{outcome="FAILED"} offset 15m)
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          description: "Review the deletion audit and keep the deployment fenced until it is safe to continue."

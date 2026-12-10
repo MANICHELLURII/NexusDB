@@ -20,17 +20,23 @@ import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
-import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
-import org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration;
-import org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration;
+import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
+import org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration;
+import org.springframework.boot.data.redis.autoconfigure.DataRedisRepositoriesAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.logging.LoggingInitializationContext;
+import org.springframework.boot.logging.LoggingSystem;
+import org.springframework.core.env.StandardEnvironment;
 
 @SpringBootConfiguration
-@EnableAutoConfiguration(exclude = {DataSourceAutoConfiguration.class, RedisAutoConfiguration.class,
-        RedisRepositoriesAutoConfiguration.class})
+@EnableAutoConfiguration(exclude = {DataSourceAutoConfiguration.class, DataRedisAutoConfiguration.class,
+        DataRedisRepositoriesAutoConfiguration.class})
 public class NexusDbApplication implements CommandLineRunner {
     public static void main(String[] args) throws IOException {
         if (args.length > 0 && args[0].equals("storage-node")) {
+            var logging = LoggingSystem.get(NexusDbApplication.class.getClassLoader());
+            logging.beforeInitialize();
+            logging.initialize(new LoggingInitializationContext(new StandardEnvironment()), "classpath:node-logback.xml", null);
             com.nexusdb.distributed.StorageNodeServer.run();
             return;
         }

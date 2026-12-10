@@ -25,3 +25,15 @@ An offline or retired node is outside a successful sweep. Keep a retiring node r
 Quiesce public writers, topology edits, repair and collection. Record the topology and take a database backup plus backups of every registered node volume from the same quiescent interval. Preserve the coordinator authority marker and PostgreSQL store identity. Include any retained volume used as a recovery source. Redis cache and rate state are disposable, and restoring an older database snapshot requires clearing the matching Redis namespace and restarting the coordinator.
 
 On restore, mount the matched volumes and start in isolation. Confirm the database policy, verify every reachable node identity, run reconciliation, and verify downloads of historical versions before accepting writes. Rerun pending migration and repair jobs after checking the reports. Backup success depends on recovering the database and sufficient verified payload replicas. Node redundancy provides storage availability and does not eliminate the coordinator or PostgreSQL as failure domains.
+
+## Run a backup and fresh restore
+
+The Python 3.9+ utility uses Docker Compose with separate authority and payload volumes. It assumes one dedicated project controls those volumes. Stop other coordinators and node processes with access to them before starting. The script stops the source writers, checks that the database is outside persisted maintenance, records a PostgreSQL dump and tar files, and writes SHA-256 checksums. Mount a destination with enough space and restrict access because the bundle contains user metadata and payloads.
+
+```powershell
+python ops/backup_restore.py backup --project nexusdb --bundle D:\private-backups\nexusdb-2026-12-09
+python ops/backup_restore.py restore --project nexusdb-restored --bundle D:\private-backups\nexusdb-2026-12-09
+docker compose -p nexusdb-restored up -d --wait
+```
+
+Set a separate loopback port if the source must run at the same time. Use the identical Compose topology and storage policy. Pass `--expansion` to both commands for the registered fourth node. Validate hashes for multiple retained versions in the restored deployment. The source payload services stay stopped after the backup. A failed restore can leave partial volumes. Recover into another fresh project and preserve the backup unchanged.

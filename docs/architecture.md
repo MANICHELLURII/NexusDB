@@ -88,3 +88,7 @@ See the [placement ADR](adr/0005-distributed-chunk-placement.md) for complexity 
 ## M6 replicas and recovery
 
 The placement catalog stores one M5 anchor and any verified replicas for a chunk. The coordinator submits candidate writes in parallel and collects W acknowledgements before the PostgreSQL version transaction. Reads verify whole chunks and can continue using another cataloged replica. Repair discovers live under-replicated chunks and uses expiring PostgreSQL leases to publish a verified copy. Maintenance collection revalidates roots and redundancy before deletion. See the [replication ADR](adr/0006-verified-replication-and-maintenance-sweep.md) and the [recovery runbook](recovery.md).
+
+## M7 operations
+
+The coordinator exposes request, transfer and bounded catalog telemetry to Prometheus on a separate port. The node metrics listener is reachable only through private deployment networks. Grafana provisions its datasource and dashboard from versioned files. Alertmanager accepts rules through Prometheus and uses a local receiver. Coordinator requests generate correlation IDs, propagate W3C context through replica workers and HTTP requests, and export bounded OTLP/HTTP batches to Jaeger. The backup process coordinates PostgreSQL and volume copies during a quiescent interval. [Deployment guide](deployment.md)

@@ -1,4 +1,4 @@
-package com.nexusdb.server;
+package com.nexusdb.infrastructure;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -9,21 +9,21 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
 
-final class CoordinatorVolumeLease implements AutoCloseable {
+public final class VolumeLease implements AutoCloseable {
     private final FileChannel channel;
     private final FileLock lock;
 
-    CoordinatorVolumeLease(Path root) throws IOException {
-        channel = FileChannel.open(root.resolve(".coordinator-lock"), CREATE, WRITE, NOFOLLOW_LINKS);
+    public VolumeLease(Path root, String lockFile) throws IOException {
+        channel = FileChannel.open(root.resolve(lockFile), CREATE, WRITE, NOFOLLOW_LINKS);
         try {
             lock = channel.tryLock();
             if (lock == null) {
-                throw new IOException("Coordinator volume is already active");
+                throw new IOException("Storage volume is already active");
             }
         } catch (IOException | RuntimeException failure) {
             channel.close();
             if (failure instanceof OverlappingFileLockException) {
-                throw new IOException("Coordinator volume is already active", failure);
+                throw new IOException("Storage volume is already active", failure);
             }
             throw failure;
         }

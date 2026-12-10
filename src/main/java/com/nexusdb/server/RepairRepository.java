@@ -122,7 +122,7 @@ class RepairRepository {
         return sql.sql("""
                 UPDATE replica_repairs SET state=:state, last_error=:error, lease=null, lease_until=null,
                     available_at=now()+make_interval(secs=>:delay)
-                WHERE id=:id AND state='RUNNING' AND lease=:lease AND lease_until>now()
+                WHERE id=:id AND state='RUNNING' AND lease=:lease AND lease_until>clock_timestamp()
                 """).param("state", state).param("error", error).param("delay", delay)
                 .param("id", job.id()).param("lease", job.lease()).update();
     }

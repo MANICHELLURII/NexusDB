@@ -71,7 +71,7 @@ class AuthController {
         }
         Instant now = Instant.now();
         var claims = JwtClaimsSet.builder().issuer(SecurityConfiguration.ISSUER).subject(user.id.toString())
-                .issuedAt(now).expiresAt(now.plus(settings.tokenTtl())).claim("role", user.role).build();
+                .audience(java.util.List.of(SecurityConfiguration.AUDIENCE)).issuedAt(now).expiresAt(now.plus(settings.tokenTtl())).claim("role", user.role).build();
         String token = tokens.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims))
                 .getTokenValue();
         return new AccessToken(token, "Bearer", settings.tokenTtl().toSeconds());

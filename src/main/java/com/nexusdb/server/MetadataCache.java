@@ -1,8 +1,8 @@
 package com.nexusdb.server;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JavaType;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JavaType;
+import tools.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -84,7 +84,7 @@ class MetadataCache {
                     return new Entry(decoded, weight(value));
                 }
             }
-        } catch (DataAccessException | JsonProcessingException e) {
+        } catch (DataAccessException | JacksonException e) {
             count("error", key, "read");
         }
         count("miss", key, "redis");
@@ -96,7 +96,7 @@ class MetadataCache {
                 return new Entry(value, weight(encoded));
             }
             return new Entry(value, Integer.MAX_VALUE);
-        } catch (JsonProcessingException | DataAccessException e) {
+        } catch (JacksonException | DataAccessException e) {
             count("error", key, "write");
             // Preserve the short local cache during Redis outages, with a conservative weight.
             return new Entry(value, MAX_ENTRY);

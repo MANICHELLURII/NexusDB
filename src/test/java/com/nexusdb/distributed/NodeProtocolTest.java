@@ -105,6 +105,18 @@ class NodeProtocolTest {
         }
     }
 
+    @Test
+    void maintenanceCannotOpenAnAlreadyActiveNodeVolume() throws Exception {
+        var volume = root.resolve("exclusive");
+        try (var ordinary = new StorageNodeServer("alpha", volume, loopback(), secret, 1)) {
+            assertThrows(java.io.IOException.class,
+                    () -> new StorageNodeServer("alpha", volume, loopback(), secret, 1, true));
+        }
+        try (var maintenance = new StorageNodeServer("alpha", volume, loopback(), secret, 1, true)) {
+            assertTrue(maintenance.port() > 0);
+        }
+    }
+
     private static InetSocketAddress loopback() {
         return new InetSocketAddress("127.0.0.1", 0);
     }

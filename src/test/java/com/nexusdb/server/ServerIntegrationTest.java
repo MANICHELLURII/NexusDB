@@ -15,13 +15,13 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -33,7 +33,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
-import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -56,9 +56,9 @@ class ServerIntegrationTest {
     private static final String SIGNING_KEY = key();
 
     @Container
-    static final PostgreSQLContainer<?> DATABASE = new PostgreSQLContainer<>("postgres:16-alpine");
+    static final PostgreSQLContainer DATABASE = new PostgreSQLContainer("postgres@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf");
     @Container
-    static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.4-alpine").withExposedPorts(6379)
+    static final GenericContainer<?> REDIS = new GenericContainer<>("redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe").withExposedPorts(6379)
             .waitingFor(Wait.forListeningPort());
     @TempDir static Path store;
 
@@ -131,7 +131,7 @@ class ServerIntegrationTest {
         Instant expired = Instant.now().minusSeconds(30);
         String token = tokens.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(),
                 JwtClaimsSet.builder().issuer("nexusdb").subject(owner.id().toString())
-                        .issuedAt(expired.minusSeconds(10)).expiresAt(expired).claim("role", "USER").build())).getTokenValue();
+                        .audience(List.of("nexusdb-api")).issuedAt(expired.minusSeconds(10)).expiresAt(expired).claim("role", "USER").build())).getTokenValue();
         mvc.perform(get(BASE).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)).andExpect(status().isUnauthorized());
         mvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
                         .content(json.writeValueAsBytes(Map.of("username", owner.name(), "password", UUID.randomUUID().toString()))))
@@ -140,6 +140,19 @@ class ServerIntegrationTest {
                 .query(String.class).single();
         assertTrue(stored.startsWith("$2"));
         assertNotEquals(PASSWORD, stored);
+    }
+
+    @Test
+    void rejectsWrongAudienceAndDoesNotEchoUntrustedCorrelationId() throws Exception {
+        var owner = user();
+        Instant now = Instant.now();
+        String foreign = tokens.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(),
+                JwtClaimsSet.builder().issuer("nexusdb").audience(List.of("foreign-service"))
+                        .subject(owner.id().toString()).issuedAt(now).expiresAt(now.plusSeconds(30))
+                        .claim("role", "USER").build())).getTokenValue();
+        mvc.perform(get(BASE).header(HttpHeaders.AUTHORIZATION, "Bearer " + foreign).header("X-Request-ID", "untrusted"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("X-Request-ID", org.hamcrest.Matchers.matchesPattern("[0-9a-f]{32}")));
     }
 
     @Test
@@ -162,8 +175,14 @@ class ServerIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON).content("{\"versionId\":\"" + version + "\"}"))
                 .andExpect(status().isNotFound());
         jdbc.sql("UPDATE accounts SET role = 'ADMIN' WHERE id = :id").param("id", guest.id()).update();
-        mvc.perform(get(BASE + "/" + object).header(HttpHeaders.AUTHORIZATION, login(guest.name())))
+        String admin = login(guest.name());
+        mvc.perform(get(BASE + "/" + object).header(HttpHeaders.AUTHORIZATION, admin))
                 .andExpect(status().isOk());
+        mvc.perform(get("/actuator/prometheus").header(HttpHeaders.AUTHORIZATION, admin))
+                .andExpect(status().isForbidden());
+        jdbc.sql("UPDATE accounts SET role = 'USER' WHERE id = :id").param("id", guest.id()).update();
+        mvc.perform(get(BASE + "/" + object).header(HttpHeaders.AUTHORIZATION, admin))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test

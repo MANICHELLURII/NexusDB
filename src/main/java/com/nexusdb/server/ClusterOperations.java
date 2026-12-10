@@ -26,13 +26,17 @@ class ClusterOperations {
     final PlacementRepository catalog;
     final NodeClient client;
     private final com.nexusdb.distributed.RemoteChunkStore replicas;
+    private final io.micrometer.core.instrument.MeterRegistry meters;
     private final Semaphore operations = new Semaphore(1);
     private volatile Map<String, Health> observed = Map.of();
 
-    ClusterOperations(PlacementRepository catalog, NodeClient client, com.nexusdb.distributed.RemoteChunkStore replicas) {
+    ClusterOperations(PlacementRepository catalog, NodeClient client, com.nexusdb.distributed.RemoteChunkStore replicas,
+                      io.micrometer.core.instrument.MeterRegistry meters) {
         this.catalog = catalog;
         this.client = client;
         this.replicas = replicas;
+        this.meters = meters;
+        meters.counter("nexus.storage.migrations", "outcome", "failed");
     }
 
     @Scheduled(fixedDelayString = "${nexus.cluster.health-millis:5000}", initialDelayString = "3000")
@@ -47,6 +51,11 @@ class ClusterOperations {
     boolean reachable(String node) {
         Health sampled = observed.get(node);
         return sampled == null || sampled.reachable();
+    }
+
+    List<String> unreachable() {
+        var nodes = observed.entrySet().stream().filter(e -> !e.getValue().reachable()).map(Map.Entry::getKey).toList();
+        return nodes.isEmpty() ? List.of("@none") : nodes;
     }
 
     TopologyView view() {
@@ -79,7 +88,14 @@ class ClusterOperations {
             if (!verified) {
                 client.repair(target, ref, replicas.read(job.hash(), target.id()));
             }
-            return catalog.finish(id, true);
+            var result = catalog.finish(id, true);
+            if (result.state().equals("DONE")) {
+                meters.counter("nexus.storage.migrations", "outcome", "completed").increment();
+            }
+            return result;
+        } catch (IOException | org.springframework.dao.DataAccessException failure) {
+            meters.counter("nexus.storage.migrations", "outcome", "failed").increment();
+            throw failure;
         } finally {
             operations.release();
         }

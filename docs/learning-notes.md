@@ -41,3 +41,10 @@
 - **Read failover.** Corrupt the preferred replica and compare the verified read with complete replica loss. Analyze why a partial stream must be discarded before switching copies.
 - **Lease fencing.** Expire a repair lease while its worker is copying data. Determine why the stale worker cannot publish a location even after it finishes.
 - **Garbage collection.** Use all historical versions as roots. Recheck a candidate after a version adds a reference, and compare database fencing with node write blocking.
+
+## M7 operational hardening
+
+- **Instrumentation boundaries.** Compare bounded route labels with per-object IDs. Follow an upload from its correlation ID through the replica worker pool and into node spans.
+- **Alert lifecycle.** Stop one node, record alert hold time and repair progress, then confirm the alert clears once scraping resumes.
+- **Backup integrity.** Restore the matching database and node volumes in a new deployment. Check independent hashes for historical versions before opening traffic.
+- **Privileges.** Demote an administrator while an access token is still valid and confirm the old token loses its authority.
