@@ -15,8 +15,9 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -30,7 +31,9 @@ public final class StorageNodeServer implements AutoCloseable {
     private final boolean maintenance;
     private final LocalChunkStore store;
     private final HttpServer http;
-    private final ThreadPoolExecutor workers;
+    private final ExecutorService workers;
+    private final Semaphore transfers;
+    private final int concurrency;
     private final VolumeLease lease;
     private boolean closed;
 
@@ -58,8 +61,10 @@ public final class StorageNodeServer implements AutoCloseable {
             lease.close();
             throw e;
         }
-        workers = new ThreadPoolExecutor(concurrency, concurrency, 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(concurrency * 4), new ThreadPoolExecutor.AbortPolicy());
+        this.concurrency = concurrency;
+        transfers = new Semaphore(concurrency);
+        // The HTTP connection cap bounds handlers. Only admitted handlers perform disk I/O.
+        workers = Executors.newVirtualThreadPerTaskExecutor();
         http.setExecutor(workers);
         http.createContext("/", this::handle);
         http.start();
@@ -69,8 +74,8 @@ public final class StorageNodeServer implements AutoCloseable {
         // Configure the JDK transport before creating its first server in this process.
         System.setProperty("jdk.httpserver.maxConnections", "96");
         System.setProperty("sun.net.httpserver.maxIdleConnections", "64");
-        System.setProperty("sun.net.httpserver.maxReqTime", "45000");
-        System.setProperty("sun.net.httpserver.maxRspTime", "45000");
+        System.setProperty("sun.net.httpserver.maxReqTime", "45");
+        System.setProperty("sun.net.httpserver.maxRspTime", "45");
         System.setProperty("sun.net.httpserver.maxReqHeaderSize", "16384");
         System.setProperty("sun.net.httpserver.nodelay", "true");
         var env = System.getenv();
@@ -127,9 +132,31 @@ public final class StorageNodeServer implements AutoCloseable {
             String operation = path.startsWith(CHUNKS + "/") ? "chunk"
                     : path.equals(CHUNKS) ? "inventory" : "node";
             try (var trace = RequestTracing.node(operation, exchange.getRequestHeaders().getFirst("traceparent"))) {
-                dispatch(exchange, path, method);
+                if (admitTransfer(method)) {
+                    try {
+                        dispatch(exchange, path, method);
+                    } finally {
+                        transfers.release();
+                    }
+                } else {
+                    exchange.getResponseHeaders().set("Connection", "close");
+                    exchange.getResponseHeaders().set("Retry-After", "1");
+                    status(exchange, 429);
+                }
                 trace.status(exchange.getResponseCode());
             }
+        }
+    }
+
+    private boolean admitTransfer(String method) {
+        if (!method.equals("GET") && !method.equals("HEAD")) {
+            return transfers.tryAcquire();
+        }
+        try {
+            return transfers.tryAcquire(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -159,8 +186,8 @@ public final class StorageNodeServer implements AutoCloseable {
         var disk = Files.getFileStore(chunks.getParent());
         var text = "nexus_node_capacity_bytes " + disk.getTotalSpace() + "\n"
                 + "nexus_node_available_bytes " + disk.getUsableSpace() + "\n"
-                + "nexus_node_active_workers " + workers.getActiveCount() + "\n"
-                + "nexus_node_queue_depth " + workers.getQueue().size() + "\n"
+                + "nexus_node_active_workers " + (concurrency - transfers.availablePermits()) + "\n"
+                + "nexus_node_queue_depth " + transfers.getQueueLength() + "\n"
                 + "nexus_trace_dropped_total " + RequestTracing.dropped() + "\n";
         byte[] body = text.getBytes(StandardCharsets.US_ASCII);
         exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4");

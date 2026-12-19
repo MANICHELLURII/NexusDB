@@ -6,6 +6,7 @@ import com.nexusdb.core.storage.ChunkStore;
 import com.nexusdb.exception.IntegrityException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
@@ -35,7 +36,13 @@ public final class LocalChunkStore implements ChunkStore {
     }
 
     public ChunkRef putVerified(ChunkRef expected, InputStream source) throws IOException {
-        return publish(expected, path(expected.hash()), temporary -> stage(expected, source, temporary));
+        Path destination = path(expected.hash());
+        if (Files.isRegularFile(destination, NOFOLLOW_LINKS)) {
+            verifyUpload(expected, source, OutputStream.nullOutputStream());
+            verifyExisting(expected);
+            return expected;
+        }
+        return publish(expected, destination, temporary -> stage(expected, source, temporary));
     }
 
     public void repairVerified(ChunkRef expected, InputStream source) throws IOException {
@@ -55,22 +62,26 @@ public final class LocalChunkStore implements ChunkStore {
     }
 
     private static void stage(ChunkRef expected, InputStream source, Path temporary) throws IOException {
+        try (var output = Files.newOutputStream(temporary)) {
+            verifyUpload(expected, source, output);
+        }
+    }
+
+    private static void verifyUpload(ChunkRef expected, InputStream source, OutputStream output) throws IOException {
         var digest = Sha256.digest();
         int remaining = expected.size();
         byte[] buffer = new byte[8192];
-        try (var output = Files.newOutputStream(temporary)) {
-            while (remaining > 0) {
-                int read = source.read(buffer, 0, Math.min(buffer.length, remaining));
-                if (read == -1) {
-                    throw new IntegrityException("Truncated chunk upload");
-                }
-                digest.update(buffer, 0, read);
-                output.write(buffer, 0, read);
-                remaining -= read;
+        while (remaining > 0) {
+            int read = source.read(buffer, 0, Math.min(buffer.length, remaining));
+            if (read == -1) {
+                throw new IntegrityException("Truncated chunk upload");
             }
-            if (source.read() != -1 || !Sha256.finish(digest).equals(expected.hash())) {
-                throw new IntegrityException("Chunk upload failed length or SHA-256 verification");
-            }
+            digest.update(buffer, 0, read);
+            output.write(buffer, 0, read);
+            remaining -= read;
+        }
+        if (source.read() != -1 || !Sha256.finish(digest).equals(expected.hash())) {
+            throw new IntegrityException("Chunk upload failed length or SHA-256 verification");
         }
     }
 

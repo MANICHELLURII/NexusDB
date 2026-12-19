@@ -147,3 +147,6 @@ See the [benchmark results and methodology](docs/benchmarks/m1-results.md).
 - [Publication decision](docs/adr/0001-atomic-local-publication.md)
 - [Roadmap](docs/roadmap.md)
 - [Learning notes](docs/learning-notes.md)
+## M8 performance validation
+
+The [M8 benchmark record](docs/benchmarks/m8-results.md) contains the single-host baseline, k6 workloads and reproduction commands. Use a disposable, loopback-only Compose deployment. The [public release gate](docs/m7-security-closure.md) remains open.

@@ -2,7 +2,7 @@ package com.nexusdb.exception;
 
 import java.io.IOException;
 
-public final class StorageUnavailableException extends IOException {
+public class StorageUnavailableException extends IOException {
     public StorageUnavailableException(String detail) {
         super(detail);
     }

@@ -6,6 +6,7 @@ import com.nexusdb.core.storage.ChunkStore;
 import com.nexusdb.distributed.PlacementCatalog.Replica;
 import com.nexusdb.distributed.PlacementCatalog.ReplicaState;
 import com.nexusdb.exception.IntegrityException;
+import com.nexusdb.exception.StorageBusyException;
 import com.nexusdb.exception.StorageUnavailableException;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -49,38 +50,44 @@ public final class RemoteChunkStore implements ChunkStore, AutoCloseable {
             if (desired.size() < quorum) {
                 throw new StorageUnavailableException("Not enough active storage nodes for the write threshold");
             }
-            List<StorageNode> verified = writeReplicas(desired, ref, snapshot);
+            var outcomes = writeReplicas(desired, ref, snapshot);
+            var verified = outcomes.stream().filter(ack -> ack.failure() == null).map(WriteResult::node).toList();
             // Catalog successful partial writes too. They remain unreferenced until a later attempt satisfies W.
             if (!verified.isEmpty() && catalog.record(ref, verified, topology.generation()).isEmpty()) {
                 continue;
             }
             if (verified.size() < quorum) {
-                throw new StorageUnavailableException("Insufficient verified replica acknowledgements");
+                long busy = outcomes.stream().filter(ack -> ack.failure() instanceof StorageBusyException).count();
+                if (busy > 0 && outcomes.size() == verified.size() + busy) {
+                    throw new StorageBusyException("Replica write capacity exhausted");
+                }
+                throw new StorageUnavailableException("Insufficient verified replica acknowledgements: "
+                        + outcomes.stream().map(WriteResult::failure).filter(java.util.Objects::nonNull)
+                                .map(IOException::getMessage).distinct().toList());
             }
             return ref;
         }
         throw new StorageUnavailableException("Storage topology changed during publication");
     }
 
-    private List<StorageNode> writeReplicas(List<StorageNode> desired, ChunkRef ref, byte[] data) throws IOException {
-        var tasks = new ArrayList<Future<StorageNode>>();
+    private record WriteResult(StorageNode node, IOException failure) {}
+
+    private List<WriteResult> writeReplicas(List<StorageNode> desired, ChunkRef ref, byte[] data) throws IOException {
+        var tasks = new ArrayList<Future<WriteResult>>();
         try {
             for (StorageNode node : desired) {
                 tasks.add(writes.submit(com.nexusdb.operations.RequestTracing.propagate(() -> {
                     try {
                         client.put(node, ref, data);
-                        return node;
+                        return new WriteResult(node, null);
                     } catch (IOException e) {
-                        return null;
+                        return new WriteResult(node, e);
                     }
                 })));
             }
-            var verified = new ArrayList<StorageNode>();
+            var verified = new ArrayList<WriteResult>();
             for (var task : tasks) {
-                var node = task.get();
-                if (node != null) {
-                    verified.add(node);
-                }
+                verified.add(task.get());
             }
             return verified;
         } catch (InterruptedException e) {
@@ -89,7 +96,7 @@ public final class RemoteChunkStore implements ChunkStore, AutoCloseable {
             failure.initCause(e);
             throw failure;
         } catch (RejectedExecutionException e) {
-            throw new StorageUnavailableException("Replica write admission is full", e);
+            throw new StorageBusyException("Coordinator replica write queue full");
         } catch (ExecutionException e) {
             throw new StorageUnavailableException("Replica worker failed", e.getCause());
         } finally {
@@ -121,32 +128,61 @@ public final class RemoteChunkStore implements ChunkStore, AutoCloseable {
     }
 
     public byte[] read(String hash, String excludeNode) throws IOException {
-        var available = ordered(hash);
+        var available = ordered(hash).stream().filter(replica -> !replica.node().id().equals(excludeNode)).toList();
         long deadline = client.failoverDeadline(available.size());
-        for (Replica replica : available) {
+        Replica deferred = null;
+        boolean busy = false;
+        for (int index = 0; index < available.size(); index++) {
             if (deadline - System.nanoTime() <= 0) {
                 break;
             }
-            if (!replica.node().id().equals(excludeNode)) {
-                try (var stream = client.openUntil(replica.node(), replica.chunk(), deadline)) {
-                    byte[] data = new byte[replica.chunk().size()];
-                    if (stream.readNBytes(data, 0, data.length) != data.length || stream.read() != -1) {
-                        throw new IntegrityException("Incomplete replica");
-                    }
-                    if (replica.state() != ReplicaState.READY) {
-                        catalog.observe(replica, ReplicaState.READY);
-                    }
+            Replica replica = available.get(index);
+            boolean probe = index == 0 && available.stream().skip(1)
+                    .anyMatch(candidate -> candidate.state() == ReplicaState.READY
+                            && candidate.node().state() != StorageNode.State.UNAVAILABLE);
+            try {
+                byte[] data = readReplica(replica, deadline, probe);
+                if (data != null) {
                     return data;
-                } catch (NoSuchFileException e) {
-                    catalog.observe(replica, ReplicaState.MISSING);
-                } catch (IntegrityException e) {
-                    catalog.observe(replica, ReplicaState.CORRUPT);
-                } catch (StorageUnavailableException e) {
-                    catalog.observe(replica, ReplicaState.UNREACHABLE);
                 }
+            } catch (NodeClient.ReplicaProbeTimeout e) {
+                deferred = replica;
+            } catch (StorageBusyException e) {
+                busy = true;
             }
         }
+        if (deferred != null && deadline - System.nanoTime() > 0) {
+            byte[] data = readReplica(deferred, deadline, false);
+            if (data != null) {
+                return data;
+            }
+        }
+        if (busy) {
+            throw new StorageBusyException("Replica read capacity exhausted");
+        }
         throw new StorageUnavailableException("No valid replica is currently reachable");
+    }
+
+    private byte[] readReplica(Replica replica, long deadline, boolean probe) throws IOException {
+        try (var stream = client.openUntil(replica.node(), replica.chunk(), deadline, probe)) {
+            byte[] data = new byte[replica.chunk().size()];
+            if (stream.readNBytes(data, 0, data.length) != data.length || stream.read() != -1) {
+                throw new IntegrityException("Incomplete replica");
+            }
+            if (replica.state() != ReplicaState.READY) {
+                catalog.observe(replica, ReplicaState.READY);
+            }
+            return data;
+        } catch (NoSuchFileException e) {
+            catalog.observe(replica, ReplicaState.MISSING);
+        } catch (IntegrityException e) {
+            catalog.observe(replica, ReplicaState.CORRUPT);
+        } catch (StorageBusyException e) {
+            throw e;
+        } catch (StorageUnavailableException e) {
+            catalog.observe(replica, ReplicaState.UNREACHABLE);
+        }
+        return null;
     }
 
     private List<Replica> ordered(String hash) {

@@ -64,12 +64,13 @@ class PostgresMetadata implements ServerMetadata {
 
     @Override
     public ObjectInfo object(Actor actor, UUID object) {
-        var scope = authority(actor, object);
+        var row = measure("authority", () -> authorizedObject(actor, object,
+                "owner_id, head_version_id, generation, name, created_at").query((result, index) ->
+                new ObjectAuthority(authorityRow(result), result.getString("name"), time(result)))
+                .optional().orElseThrow(ApiFailure::missing));
+        var scope = row.scope();
         return cache.get(MetadataCache.Key.object(scope.owner(), object, scope.generation()), ObjectInfo.class,
-                () -> measure("object", () -> jdbc.sql("SELECT name, created_at FROM objects WHERE id = :id")
-                        .param("id", object).query((row, index) ->
-                                new ObjectInfo(object, row.getString("name"), scope.head(), time(row)))
-                        .optional().orElseThrow(ApiFailure::missing)));
+                () -> new ObjectInfo(object, row.name(), scope.head(), row.createdAt()));
     }
 
     @Override
@@ -78,15 +79,17 @@ class PostgresMetadata implements ServerMetadata {
     }
 
     private Authority authority(Actor actor, UUID object) {
-        return measure("authority", () -> {
-            var query = jdbc.sql("SELECT owner_id, head_version_id, generation FROM objects WHERE id = :id"
-                    + (actor.admin() ? "" : " AND owner_id = :owner")).param("id", object);
-            if (!actor.admin()) {
-                query.param("owner", actor.id());
-            }
-            return query.query((row, index) -> authorityRow(row)).optional().orElseThrow(ApiFailure::missing);
-        });
+        return measure("authority", () -> authorizedObject(actor, object, "owner_id, head_version_id, generation")
+                .query((row, index) -> authorityRow(row)).optional().orElseThrow(ApiFailure::missing));
     }
+
+    private JdbcClient.StatementSpec authorizedObject(Actor actor, UUID object, String columns) {
+        var query = jdbc.sql("SELECT " + columns + " FROM objects WHERE id = :id"
+                + (actor.admin() ? "" : " AND owner_id = :owner")).param("id", object);
+        return actor.admin() ? query : query.param("owner", actor.id());
+    }
+
+    private record ObjectAuthority(Authority scope, String name, Instant createdAt) {}
 
     private record Authority(UUID owner, UUID head, long generation) {}
 

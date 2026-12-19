@@ -48,3 +48,9 @@
 - **Alert lifecycle.** Stop one node, record alert hold time and repair progress, then confirm the alert clears once scraping resumes.
 - **Backup integrity.** Restore the matching database and node volumes in a new deployment. Check independent hashes for historical versions before opening traffic.
 - **Privileges.** Demote an administrator while an access token is still valid and confirm the old token loses its authority.
+
+## M8 performance engineering
+
+- **Failure timing.** Delay response headers, then compare that result with a stalled response body. A soft timeout can reroute a read without declaring the first copy unhealthy.
+- **Database round trips.** Compare an indexed query's execution time with end-to-end latency. Inspect the number of calls independently of the time needed to execute each one.
+- **Load accounting.** Separate successful payload throughput from rejected traffic and capture client and server resource consumption. Closed-loop load on a single host makes the generator and the services compete for resources.

@@ -160,7 +160,7 @@ class PlacementRepository implements PlacementCatalog {
         if (!placement.chunk().equals(chunk)) {
             throw new IllegalStateException("Chunk catalog has inconsistent length");
         }
-        verified.stream().map(StorageNode::id).distinct().sorted().forEach(node -> ready(chunk.hash(), node));
+        ready(chunk.hash(), verified.stream().map(StorageNode::id).distinct().toList());
         return Optional.of(placement);
     }
 
@@ -186,11 +186,16 @@ class PlacementRepository implements PlacementCatalog {
     }
 
     void ready(String hash, String node) {
+        ready(hash, List.of(node));
+    }
+
+    private void ready(String hash, List<String> nodes) {
         sql.sql("""
-                INSERT INTO chunk_replicas(hash,node_id) VALUES (:hash,:node)
+                INSERT INTO chunk_replicas(hash,node_id)
+                SELECT :hash, node_id FROM unnest(ARRAY[:nodes]::text[]) AS nodes(node_id) ORDER BY node_id
                 ON CONFLICT (hash,node_id) DO UPDATE SET state='READY', observed_at=now(),
                                                        revision=chunk_replicas.revision+1
-                """).param("hash", hash).param("node", node).update();
+                """).param("hash", hash).param("nodes", nodes).update();
     }
 
     boolean inMaintenance() {

@@ -92,3 +92,11 @@ The placement catalog stores one M5 anchor and any verified replicas for a chunk
 ## M7 operations
 
 The coordinator exposes request, transfer and bounded catalog telemetry to Prometheus on a separate port. The node metrics listener is reachable only through private deployment networks. Grafana provisions its datasource and dashboard from versioned files. Alertmanager accepts rules through Prometheus and uses a local receiver. Coordinator requests generate correlation IDs, propagate W3C context through replica workers and HTTP requests, and export bounded OTLP/HTTP batches to Jaeger. The backup process coordinates PostgreSQL and volume copies during a quiescent interval. [Deployment guide](deployment.md)
+
+## M8 read path
+
+When the catalog lists another ready replica, the first read gets up to 350 ms for response headers, including time waiting for a transport permit, and up to 750 ms total for a verified body. A short timeout defers that replica without recording a failure. The coordinator can retry it within the overall deadline if the alternate replicas fail. Each response must pass full length and SHA-256 checks. The read path uses the shared HTTP connection pool and keeps one active replica request per chunk.
+
+The storage node limits concurrent connections and controls disk work with a separate admission semaphore. Readiness remains independent of disk admission. Reads have a 500 ms admission window to absorb brief bursts, and writes try once at the node. Requests that exhaust admission receive explicit backpressure. Duplicate writes verify both the incoming stream and the stored copy before acknowledging. Replica catalog updates publish verified rows in one ordered statement and advance the observation revision on each row.
+
+An object metadata read projects the name, creation time, owner, current head and cache generation in one PostgreSQL query. The row authorizes the request before the cache lookup. A cache miss builds the response from that same row, and conditional writes still use the authoritative head.

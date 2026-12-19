@@ -17,9 +17,16 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 class ApiProblems {
     private static final Logger LOG = LoggerFactory.getLogger(ApiProblems.class);
 
+    @ExceptionHandler(com.nexusdb.exception.StorageBusyException.class)
+    ResponseEntity<ProblemDetail> busy(com.nexusdb.exception.StorageBusyException failure, HttpServletRequest request) {
+        LOG.atInfo().addKeyValue("reason", failure.getMessage()).log("storage_backpressure");
+        return api(new ApiFailure(HttpStatus.TOO_MANY_REQUESTS, "Transfer capacity exceeded"), request);
+    }
+
     @ExceptionHandler(com.nexusdb.exception.StorageUnavailableException.class)
     ResponseEntity<ProblemDetail> storage(com.nexusdb.exception.StorageUnavailableException failure,
                                           HttpServletRequest request) {
+        LOG.atWarn().addKeyValue("reason", failure.getMessage()).log("storage_unavailable");
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header("Retry-After", "1")
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem(HttpStatus.SERVICE_UNAVAILABLE, "Authoritative storage is temporarily unavailable", request));

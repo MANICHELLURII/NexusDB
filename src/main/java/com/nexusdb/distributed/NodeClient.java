@@ -3,6 +3,7 @@ package com.nexusdb.distributed;
 import com.nexusdb.core.hashing.Sha256;
 import com.nexusdb.core.manifest.ChunkRef;
 import com.nexusdb.exception.IntegrityException;
+import com.nexusdb.exception.StorageBusyException;
 import com.nexusdb.exception.StorageUnavailableException;
 import java.io.BufferedReader;
 import java.io.FilterInputStream;
@@ -13,6 +14,7 @@ import java.io.InterruptedIOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -94,7 +96,11 @@ public final class NodeClient implements AutoCloseable {
     }
 
     public InputStream openUntil(StorageNode node, ChunkRef ref, long deadline) throws IOException {
-        var response = send(node, "GET", chunkPath(ref), BodyPublishers.noBody(), false, deadline);
+        return openUntil(node, ref, deadline, false);
+    }
+
+    InputStream openUntil(StorageNode node, ChunkRef ref, long deadline, boolean probe) throws IOException {
+        var response = send(node, "GET", chunkPath(ref), BodyPublishers.noBody(), false, deadline, probe);
         try {
             if (response.status() == 404) {
                 throw new java.nio.file.NoSuchFileException("Replica missing");
@@ -210,20 +216,34 @@ public final class NodeClient implements AutoCloseable {
 
     private WireResponse send(StorageNode node, String method, String path, HttpRequest.BodyPublisher body,
                               boolean repair, long budget) throws IOException {
+        return send(node, method, path, body, repair, budget, false);
+    }
+
+    private WireResponse send(StorageNode node, String method, String path, HttpRequest.BodyPublisher body,
+                              boolean repair, long budget, boolean probe) throws IOException {
         long deadline = System.nanoTime() + Math.min(timeout.toNanos(), budget - System.nanoTime());
+        long headerDeadline = probe
+                ? System.nanoTime() + Math.min(remaining(deadline), TimeUnit.MILLISECONDS.toNanos(350)) : deadline;
         if (node.state() == StorageNode.State.UNAVAILABLE) {
             throw new StorageUnavailableException("Authoritative storage node is unavailable");
         }
         try {
-            if (!permits.tryAcquire(remaining(deadline), TimeUnit.NANOSECONDS)) {
-                throw new StorageUnavailableException("Internal storage transport is busy");
+            if (!permits.tryAcquire(remaining(headerDeadline), TimeUnit.NANOSECONDS)) {
+                if (probe) {
+                    throw new ReplicaProbeTimeout();
+                }
+                throw new StorageBusyException("Coordinator transport permits exhausted");
             }
         } catch (InterruptedException e) {
             throw interrupted(e);
         }
         boolean handedOff = false;
         try (var trace = com.nexusdb.operations.RequestTracing.client("storage." + method)) {
-            var request = HttpRequest.newBuilder(node.address().resolve(path)).timeout(Duration.ofNanos(remaining(deadline)))
+            long headerTime = headerDeadline - System.nanoTime();
+            if (probe && headerTime <= 0) {
+                throw new ReplicaProbeTimeout();
+            }
+            var request = HttpRequest.newBuilder(node.address().resolve(path)).timeout(Duration.ofNanos(remaining(headerDeadline)))
                     .header("Authorization", authorization).header("traceparent", trace.header()).method(method, body);
             if (repair) {
                 request.header("X-Nexus-Repair", "true");
@@ -234,17 +254,30 @@ public final class NodeClient implements AutoCloseable {
                 response.body().close();
                 throw new StorageUnavailableException("Storage node identity or credentials could not be verified");
             }
+            if (response.statusCode() == 429) {
+                response.body().close();
+                throw new StorageBusyException("Storage node transfer permits exhausted");
+            }
             if (deadline - System.nanoTime() <= 0) {
                 response.body().close();
                 throw new StorageUnavailableException("Storage request exceeded its deadline");
             }
-            var download = new TimedBody(response.body(), deadline);
+            long bodyDeadline = probe
+                    ? Math.min(deadline, headerDeadline + TimeUnit.MILLISECONDS.toNanos(400)) : deadline;
+            var download = new TimedBody(response.body(), bodyDeadline, probe);
             handedOff = true;
             return new WireResponse(response.statusCode(), response.headers().firstValueAsLong("Content-Length"), download,
                     response.headers().firstValue("X-Nexus-Node-Mode").filter("maintenance"::equals).isPresent(),
                     response.headers().firstValueAsLong("X-Nexus-Deleted-Bytes").orElse(0));
         } catch (InterruptedException e) {
             throw interrupted(e);
+        } catch (ReplicaProbeTimeout | StorageBusyException e) {
+            throw e;
+        } catch (HttpTimeoutException e) {
+            if (probe) {
+                throw new ReplicaProbeTimeout();
+            }
+            throw new StorageUnavailableException("Internal storage connection timed out", e);
         } catch (IOException e) {
             throw new StorageUnavailableException("Internal storage connection failed", e);
         } finally {
@@ -252,6 +285,10 @@ public final class NodeClient implements AutoCloseable {
                 permits.release();
             }
         }
+    }
+
+    static final class ReplicaProbeTimeout extends IOException {
+        private static final long serialVersionUID = 1L;
     }
 
     private static long remaining(long deadline) throws StorageUnavailableException {
@@ -283,6 +320,8 @@ public final class NodeClient implements AutoCloseable {
         for (int attempt = 0; attempt < attempts; attempt++) {
             try {
                 return call.run();
+            } catch (StorageBusyException e) {
+                throw e;
             } catch (StorageUnavailableException e) {
                 last = e;
             }
@@ -304,10 +343,12 @@ public final class NodeClient implements AutoCloseable {
     private final class TimedBody extends FilterInputStream {
         private final AtomicBoolean closed = new AtomicBoolean();
         private final java.util.concurrent.ScheduledFuture<?> timer;
+        private final boolean probe;
         private volatile boolean timedOut;
 
-        TimedBody(InputStream body, long deadline) {
+        TimedBody(InputStream body, long deadline, boolean probe) {
             super(body);
+            this.probe = probe;
             timer = deadlines.schedule(() -> {
                 timedOut = true;
                 try {
@@ -326,17 +367,24 @@ public final class NodeClient implements AutoCloseable {
 
         @Override
         public int read(byte[] buffer, int offset, int count) throws IOException {
-            if (timedOut) {
-                throw new StorageUnavailableException("Storage response body exceeded its deadline");
-            }
+            checkDeadline();
+            int read;
             try {
-                int read = in.read(buffer, offset, count);
-                if (timedOut) {
-                    throw new StorageUnavailableException("Storage response body exceeded its deadline");
-                }
-                return read;
+                read = in.read(buffer, offset, count);
             } catch (IOException e) {
+                checkDeadline();
                 throw new StorageUnavailableException("Storage response stream was interrupted", e);
+            }
+            checkDeadline();
+            return read;
+        }
+
+        private void checkDeadline() throws IOException {
+            if (timedOut) {
+                if (probe) {
+                    throw new ReplicaProbeTimeout();
+                }
+                throw new StorageUnavailableException("Storage response body exceeded its deadline");
             }
         }
 
