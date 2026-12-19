@@ -7,7 +7,7 @@ Interactive Swagger UI is served at `/swagger-ui.html`. The generated OpenAPI do
 | POST `/api/v1/auth/register` | JSON `username` and `password`. Creates a USER and returns 201. |
 | POST `/api/v1/auth/login` | Same JSON. Returns `accessToken`, `tokenType`, and `expiresIn`. |
 | POST `/api/v1/objects` | JSON `name`. Returns 201, an object UUID, Location and the initial ETag `"empty"`. |
-| GET `/api/v1/objects` | Lists visible objects. Supports zero-based `page` and `size` from 1–100. |
+| GET `/api/v1/objects` | Lists visible objects. Supports zero-based `page`, `size` from 1–100, and optional lowercase name-substring search in `q`. Ownership and search filters apply before pagination. |
 | GET `/api/v1/objects/{id}` | Returns object metadata and its current ETag. |
 | POST `/api/v1/objects/{id}/versions` | Raw `application/octet-stream` body. Required `If-Match`. Optional `X-Filename` and `X-Commit-Message`. Returns 201 and the new ETag. |
 | GET `/api/v1/objects/{id}/versions` | Lists versions newest first using the same pagination parameters. |

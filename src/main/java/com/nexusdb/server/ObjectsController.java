@@ -71,8 +71,9 @@ class ObjectsController {
     @GetMapping
     ServerMetadata.Page<ServerMetadata.ObjectInfo> list(@AuthenticationPrincipal Jwt jwt,
             @RequestParam(defaultValue = "0") @Min(0) @Max(1_000_000) int page,
-            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
-        return metadata.objects(Actor.from(jwt), page, size);
+            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size,
+            @RequestParam(defaultValue = "") @Pattern(regexp = "[a-z0-9_-]{0,64}") String q) {
+        return metadata.objects(Actor.from(jwt), page, size, q);
     }
 
     @GetMapping("/{id}")

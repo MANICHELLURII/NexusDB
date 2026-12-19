@@ -13,3 +13,7 @@ __pycache__/
 .vscode/
 *.iml
 /node-storage/
+/dashboard/node_modules/
+/dashboard/dist/
+/dashboard/playwright-report/
+/dashboard/test-results/

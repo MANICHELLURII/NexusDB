@@ -100,3 +100,7 @@ When the catalog lists another ready replica, the first read gets up to 350 ms f
 The storage node limits concurrent connections and controls disk work with a separate admission semaphore. Readiness remains independent of disk admission. Reads have a 500 ms admission window to absorb brief bursts, and writes try once at the node. Requests that exhaust admission receive explicit backpressure. Duplicate writes verify both the incoming stream and the stored copy before acknowledging. Replica catalog updates publish verified rows in one ordered statement and advance the observation revision on each row.
 
 An object metadata read projects the name, creation time, owner, current head and cache generation in one PostgreSQL query. The row authorizes the request before the cache lookup. A cache miss builds the response from that same row, and conditional writes still use the authoritative head.
+
+## M9 management console
+
+The React console uses a loopback same-origin proxy and keeps bearer tokens in memory. Search applies a name-substring filter alongside the server's existing owner constraint before pagination. Upload and rollback send the observed head as a strong ETag. The operator view appears only after a successful ADMIN-protected request. It reads observed node health and repair status from the storage admin API and uses Actuator for accounting and performance metrics. Missing telemetry is shown as unavailable.

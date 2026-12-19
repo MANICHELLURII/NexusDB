@@ -12,14 +12,14 @@ from m5_distributed import ADMIN, authenticate, docker, download, percentiles, s
 from m6_reliability import body, put, sql
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    if not re.fullmatch("nexusdb-m8-[a-z0-9-]+", args.project):
-        parser.error("Use a dedicated M8 Compose project")
+    args = parser.parse_args(argv)
+    if not re.fullmatch("nexusdb-m(?:8|9)-[a-z0-9-]+", args.project):
+        parser.error("Use a dedicated NexusDB benchmark Compose project")
 
     api = Api(f"http://127.0.0.1:{args.port}")
     authenticate(api, args.project + "-postgres-1")

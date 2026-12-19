@@ -103,9 +103,12 @@ class PostgresMetadata implements ServerMetadata {
     }
 
     @Override
-    public Page<ObjectInfo> objects(Actor actor, int page, int size) {
+    public Page<ObjectInfo> objects(Actor actor, int page, int size, String query) {
         var request = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt", "id"));
-        var rows = actor.admin() ? objects.findAllBy(request) : objects.findAllByOwnerId(actor.id(), request);
+        var rows = query.isEmpty()
+                ? (actor.admin() ? objects.findAllBy(request) : objects.findAllByOwnerId(actor.id(), request))
+                : (actor.admin() ? objects.findAllByNameContaining(query, request)
+                        : objects.findAllByOwnerIdAndNameContaining(actor.id(), query, request));
         return new Page<>(rows.getContent().stream().map(ObjectInfo::from).toList(), page, size, rows.hasNext());
     }
 

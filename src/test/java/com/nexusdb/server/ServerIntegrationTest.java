@@ -160,6 +160,11 @@ class ServerIntegrationTest {
         var owner = user();
         var guest = user();
         UUID object = create(owner, "private");
+        mvc.perform(get(BASE + "?q=riva&size=1").header(HttpHeaders.AUTHORIZATION, owner.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].name").value("private"))
+                .andExpect(jsonPath("$.hasMore").value(false));
+        mvc.perform(get(BASE + "?q=riva").header(HttpHeaders.AUTHORIZATION, guest.bearer()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty());
         UUID version = upload(owner, object, "\"empty\"", new byte[]{1, 2, 3}, null);
         for (String path : new String[]{"", "/versions", "/versions/" + version + "/content",
                 "/diff?before=" + version + "&after=" + version}) {

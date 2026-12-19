@@ -21,7 +21,10 @@ interface ServerMetadata extends ManifestStore {
     ObjectInfo create(Actor actor, String name);
     ObjectInfo object(Actor actor, UUID objectId);
     UUID authoritativeHead(Actor actor, UUID objectId);
-    Page<ObjectInfo> objects(Actor actor, int page, int size);
+    default Page<ObjectInfo> objects(Actor actor, int page, int size) {
+        return objects(actor, page, size, "");
+    }
+    Page<ObjectInfo> objects(Actor actor, int page, int size, String query);
     Page<VersionInfo> history(Actor actor, UUID objectId, int page, int size);
     VersionData version(Actor actor, UUID objectId, UUID versionId);
     VersionInfo publish(Actor actor, UUID objectId, UUID expected, FileManifest manifest, String message);
